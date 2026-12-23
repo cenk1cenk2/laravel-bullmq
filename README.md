@@ -1,93 +1,108 @@
 # laravel-bullmq
 
+Jobs for [Laravel Rust](https://crates.io/crates/laravel-rust) applications that run on [BullMQ](https://crates.io/crates/bullmq-official). Defining and dispatching a job reads like Laravel. BullMQ does the queueing, so jobs get duplicate handling per dispatch, limits across processes and schedules with a time zone. The workers run inside the server process.
 
+This is its own job API. It isn't a driver for Laravel's queue, so `queue:work`, job middleware, chains, batches and `Queue::fake` don't apply to these jobs.
 
-## Getting started
+## Define a job
 
-To make it easy for you to get started with GitLab, here's a list of recommended next steps.
+```rust
+use laravel::prelude::*;
+use laravel_bullmq::{Attempt, Job, JobOptions};
+use serde::{Deserialize, Serialize};
 
-Already a pro? Just edit this README.md and make it your own. Want to make it easy? [Use the template at the bottom](#editing-this-readme)!
+#[derive(Serialize, Deserialize)]
+struct RenderCard {
+    key: String,
+}
 
-## Add your files
+impl Job for RenderCard {
+    const NAME: &'static str = "render-card";
 
-* [Create](https://docs.gitlab.com/user/project/repository/web_editor/#create-a-file) or [upload](https://docs.gitlab.com/user/project/repository/web_editor/#upload-a-file) files
-* [Add files using the command line](https://docs.gitlab.com/topics/git/add_files/#add-files-to-a-git-repository) or push an existing Git repository with the following command:
+    fn options() -> JobOptions {
+        JobOptions::new().queue("cards").tries(5).exponential_backoff(1.seconds()).debounce_for(2.seconds())
+    }
 
+    fn deduplication_id(&self) -> String {
+        self.key.clone()
+    }
+
+    async fn handle(self, _: &Attempt) -> laravel::Result<()> {
+        laravel::resolve::<Cards>().await?.render(&self.key).await
+    }
+}
 ```
-cd existing_repo
-git remote add origin https://gitlab.kilic.dev/libraries/laravel-bullmq.git
-git branch -M main
-git push -uf origin main
+
+## Register and run it
+
+```rust
+use laravel::config::Config;
+use laravel_bullmq::{BullmqServiceProvider, Queues};
+
+fn queues(queues: &mut Queues, _: &Config) {
+    queues.job::<RenderCard>();
+    queues.queue("cards").concurrency(5).rate_limit(10, 1.seconds());
+    queues.schedule("midnight", RotateBoard {}).cron("0 0 * * *").timezone("Europe/Vienna");
+}
+
+laravel::Application::configure().with_providers(|providers| {
+    providers.add(BullmqServiceProvider(queues));
+})
 ```
 
-## Integrate with your tools
+The server starts the workers and stops them at shutdown. `Bullmq::is_ready` says whether they started, for a readiness probe. It doesn't notice when Redis goes away later. [`examples/server.rs`](examples/server.rs) is a complete application.
 
-* [Set up project integrations](https://gitlab.kilic.dev/libraries/laravel-bullmq/-/settings/integrations)
+`queues.at_start(FirstRun {})` dispatches a job each time a process starts, unless an earlier one still waits or runs. It isn't once per deployment, and a start that got no answer from Redis repeats it, so the job has to be safe to repeat.
 
-## Collaborate with your team
+A queue belongs to one application, because its worker fails the jobs that it doesn't know.
 
-* [Invite team members and collaborators](https://docs.gitlab.com/user/project/members/)
-* [Create a new merge request](https://docs.gitlab.com/user/project/merge_requests/creating_merge_requests/)
-* [Automatically close issues from merge requests](https://docs.gitlab.com/user/project/issues/managing_issues/#closing-issues-automatically)
-* [Enable merge request approvals](https://docs.gitlab.com/user/project/merge_requests/approvals/)
-* [Set auto-merge](https://docs.gitlab.com/user/project/merge_requests/auto_merge/)
+Stop the old processes before you start a version that adds a job or changes a limit or schedule. When both run, the old one can fail the new job or write its old settings back.
 
-## Test and Deploy
+Limits and schedules are written at start. When Redis loses its data, restart the application to set them again.
 
-Use the built-in continuous integration in GitLab.
+## Dispatch it
 
-* [Get started with GitLab CI/CD](https://docs.gitlab.com/ci/quick_start/)
-* [Analyze your code for known vulnerabilities with Static Application Security Testing (SAST)](https://docs.gitlab.com/user/application_security/sast/)
-* [Deploy to Kubernetes, Amazon EC2, or Amazon ECS using Auto Deploy](https://docs.gitlab.com/topics/autodevops/requirements/)
-* [Use pull-based deployments for improved Kubernetes management](https://docs.gitlab.com/user/clusters/agent/)
-* [Set up protected environments](https://docs.gitlab.com/ci/environments/protected_environments/)
+```rust
+RenderCard { key }.dispatch().await?;
+RenderCard { key }.dispatch().delay(10.seconds()).await?;
+RenderCard { key }.dispatch().throttle_for(1.minutes()).await?;
+```
 
-***
+## Duplicates
 
-# Editing this README
+Dispatches of one job with the same `deduplication_id` are duplicates. The job's options choose a rule, and a dispatch can choose another.
 
-When you're ready to make this README your own, just edit this file and use the handy template below (or feel free to structure it however you want - this is just a starting point!). Thanks to [makeareadme.com](https://www.makeareadme.com/) for this template.
+| Rule | A duplicate while the job is held back | A duplicate during a run |
+| --- | --- | --- |
+| `debounce_for(delay)` | replaces the held job and starts the delay again | runs after it, only the latest |
+| `throttle_for(delay)` | is dropped | runs after it, only the latest |
+| `unique()` | is dropped | is dropped |
 
-## Suggestions for a good README
+`debounce_for` only replaces a job that is held back by its delay. A job that is due but waits for a free worker or the rate limit stays, and drops its duplicates.
 
-Every project is different, so consider which of these sections apply to yours. The sections used in the template are suggestions for most open source projects. Also keep in mind that while a README can be too long and detailed, too long is better than too short. If you think your README is too long, consider utilizing another form of documentation rather than cutting out information.
+## Where it differs from Laravel's queue
 
-## Name
-Choose a self-explaining name for your project.
+- `attempt.release(delay)` doesn't use up a try. Only errors and panics do.
+- `exponential_backoff` doubles its delay, while Laravel's `backoff` takes a list.
+- There is no `failed` hook. Check `attempt.is_last()` in `handle`. BullMQ can also fail a job itself, when its processes keep crashing, and then no code of the job runs.
+- `handle` resolves its services with `laravel::resolve`, because there is no attribute macro.
+- A job that loses its lock is stopped at its next await, because another process may own it. Every step has to be safe to repeat.
+- A long job can wait for `attempt.stopping()` at the points where it can resume, and release itself to the next process.
 
-## Description
-Let people know what your project can do specifically. Provide context and add a link to any reference visitors might be unfamiliar with. A list of Features or a Background subsection can also be added here. If there are alternatives to your project, this is a good place to list differentiating factors.
+## Settings
 
-## Badges
-On some READMEs, you may see small images that convey metadata, such as whether or not all the tests are passing for the project. You can use Shields to add some to your README. Many services also have instructions for adding a badge.
+| Variable | Meaning | Default |
+| --- | --- | --- |
+| `REDIS_URL` | Redis or Valkey | required |
+| `QUEUE_PREFIX` | Prefix of every key. Applications that share a Redis need their own | required |
+| `QUEUE_RETENTION_COMPLETED` | Seconds that completed jobs are kept | `3600` |
+| `QUEUE_RETENTION_FAILED` | Seconds that failed jobs are kept | `604800` |
+| `QUEUE_DRAIN_TIMEOUT` | Seconds that running jobs get at shutdown. Keep it below `SERVER_SHUTDOWN_TIMEOUT` | `15` |
 
-## Visuals
-Depending on what you are making, it can be a good idea to include screenshots or even a video (you'll frequently see GIFs rather than actual videos). Tools like ttygif can help, but check out Asciinema for a more sophisticated method.
+## Development
 
-## Installation
-Within a particular ecosystem, there may be a common way of installing things, such as using Yarn, NuGet, or Homebrew. However, consider the possibility that whoever is reading your README is a novice and would like more guidance. Listing specific steps helps remove ambiguity and gets people to using your project as quickly as possible. If it only runs in a specific context like a particular programming language version or operating system or has dependencies that have to be installed manually, also add a Requirements subsection.
+The tests need a Redis or Valkey at `REDIS_URL`, by default `redis://127.0.0.1:6379`.
 
-## Usage
-Use examples liberally, and show the expected output if you can. It's helpful to have inline the smallest example of usage that you can demonstrate, while providing links to more sophisticated examples if they are too long to reasonably include in the README.
-
-## Support
-Tell people where they can go to for help. It can be any combination of an issue tracker, a chat room, an email address, etc.
-
-## Roadmap
-If you have ideas for releases in the future, it is a good idea to list them in the README.
-
-## Contributing
-State if you are open to contributions and what your requirements are for accepting them.
-
-For people who want to make changes to your project, it's helpful to have some documentation on how to get started. Perhaps there is a script that they should run or some environment variables that they need to set. Make these steps explicit. These instructions could also be useful to your future self.
-
-You can also document commands to lint the code or run tests. These steps help to ensure high code quality and reduce the likelihood that the changes inadvertently break something. Having instructions for running tests is especially helpful if it requires external setup, such as starting a Selenium server for testing in a browser.
-
-## Authors and acknowledgment
-Show your appreciation to those who have contributed to the project.
-
-## License
-For open source projects, say how it is licensed.
-
-## Project status
-If you have run out of energy or time for your project, put a note at the top of the README saying that development has slowed down or stopped completely. Someone may choose to fork your project or volunteer to step in as a maintainer or owner, allowing your project to keep going. You can also make an explicit request for maintainers.
+```shell
+cargo test
+```

@@ -1,0 +1,49 @@
+---
+stages:
+  - install
+  - build
+
+include:
+  - project: devops/pipelines
+    ref: references@1.5.0
+    file: /references/workflow.gitlab-ci.yml
+
+  - project: devops/pipelines
+    ref: rust@1.1.0
+    file:
+      - /rust/install.gitlab-ci.yml
+      - /rust/lint.gitlab-ci.yml
+      - /rust/test.gitlab-ci.yml
+      - /rust/publish.gitlab-ci.yml
+
+install:
+  stage: install
+  extends: .rust-install
+
+lint:
+  stage: build
+  extends: .rust-lint
+  needs:
+    - install
+
+test:
+  stage: build
+  extends: .rust-test
+  services:
+    - name: valkey/valkey:9.2.2-alpine
+      alias: valkey
+  variables:
+    REDIS_URL: redis://valkey:6379
+  needs:
+    - install
+
+package:
+  stage: build
+  extends: .rust-publish
+  variables:
+    RUST_PUBLISH_DRY_RUN: "true"
+  needs:
+    - install
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+      interruptible: true
