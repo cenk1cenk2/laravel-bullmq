@@ -1722,7 +1722,7 @@ dependencies = [
 
 [[package]]
 name = "laravel-bullmq"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "anyhow",
  "bullmq-official",
