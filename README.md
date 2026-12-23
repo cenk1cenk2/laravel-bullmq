@@ -107,8 +107,6 @@ Dispatches of one job with the same `deduplication_id` are duplicates. The job's
 
 ## Development
 
-The tests need a Redis or Valkey at `REDIS_URL`, by default `redis://127.0.0.1:6379`.
+Fetch dependencies with `task install`. Use `task format` to apply Clippy fixes and rustfmt, `task lint` to check both, and `task test` to run nextest. Use a disposable Redis or Valkey at `REDIS_URL`, by default `redis://127.0.0.1:6379`. Run `hk install` to format before commit and lint and test before push.
 
-```shell
-cargo test
-```
+`task build` builds the library for debugging. `task release` builds an optimized library without publishing it. Use `task update` to update dependencies and `task clean` to remove build output. The shared `task run` needs an application binary. This crate only provides a library and an example server.

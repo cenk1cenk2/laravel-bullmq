@@ -1,0 +1,27 @@
+amends "package://github.com/jdx/hk/releases/download/v2.18.0/hk@2.18.0#/Config.pkl"
+import "package://github.com/jdx/hk/releases/download/v2.18.0/hk@2.18.0#/Builtins.pkl"
+
+hooks {
+  ["pre-commit"] {
+    fix = true
+    stash = "git"
+    steps {
+      ["cargo-clippy"] = (Builtins.cargo_clippy)
+      ["cargo-fmt"] = (Builtins.cargo_fmt) {
+        depends = List("cargo-clippy")
+      }
+    }
+  }
+  ["pre-push"] {
+    steps {
+      ["cargo-clippy"] = (Builtins.cargo_clippy) {
+        glob = List("**/*.rs", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml")
+        check = "cargo clippy --all-targets -- -D warnings"
+      }
+      ["cargo-nextest"] {
+        depends = List("cargo-clippy")
+        check = "cargo nextest run"
+      }
+    }
+  }
+}
