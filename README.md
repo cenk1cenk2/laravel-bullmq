@@ -4,6 +4,12 @@ Jobs for [Laravel Rust](https://crates.io/crates/laravel-rust) applications that
 
 This is its own job API. It isn't a driver for Laravel's queue, so `queue:work`, job middleware, chains, batches and `Queue::fake` don't apply to these jobs.
 
+## Installation
+
+```shell
+cargo add laravel-bullmq@1
+```
+
 ## Define a job
 
 ```rust
