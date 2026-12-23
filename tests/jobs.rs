@@ -1393,15 +1393,116 @@ async fn a_schedule_that_lost_its_next_run_gets_a_new_one() {
     stop(&app).await;
 }
 
-/// Has the name of `Render`, but isn't registered.
+#[tokio::test]
+async fn jobs_with_the_same_name_run_on_their_own_queues() {
+    #[derive(Serialize, Deserialize)]
+    struct Board(u32);
+
+    impl Job for Board {
+        const NAME: &'static str = "render";
+        fn options() -> JobOptions {
+            JobOptions::new().queue("boards")
+        }
+        fn deduplication_id(&self) -> String {
+            self.0.to_string()
+        }
+        async fn handle(self, _: &Attempt) -> laravel::Result<()> {
+            log("board-render", "board", 0);
+            Ok(())
+        }
+    }
+
+    let mut cards = listen("card-render");
+    let mut boards = listen("board-render");
+    let app = application("same-name", |queues| {
+        queues.job::<Render>().job::<Board>();
+    });
+    app.scope(async || {
+        render("card-render", 1, 2)
+            .dispatch()
+            .unique()
+            .await
+            .unwrap();
+        Board(1).dispatch().unique().await.unwrap();
+    })
+    .await;
+    let bullmq = app.resolve::<Bullmq>().await;
+    for name in ["cards", "boards"] {
+        let queue = bullmq.queue(name).await.unwrap();
+        let waiting = queue.get_waiting(0, -1).await.unwrap();
+        assert_eq!(waiting.len(), 1);
+        assert_eq!(waiting[0].name(), "render");
+        assert_eq!(
+            queue
+                .get_deduplication_job_id("render:1")
+                .await
+                .unwrap()
+                .as_deref(),
+            Some(waiting[0].id())
+        );
+    }
+    start(&app).await;
+    expect(&mut cards, "start 2").await;
+    expect(&mut boards, "board").await;
+    stop(&app).await;
+}
+
+#[tokio::test]
+async fn schedules_with_the_same_id_and_job_name_run_on_their_own_queues() {
+    #[derive(Serialize, Deserialize)]
+    struct Group {}
+
+    impl Job for Group {
+        const NAME: &'static str = "render";
+        fn options() -> JobOptions {
+            JobOptions::new().queue("groups")
+        }
+        async fn handle(self, _: &Attempt) -> laravel::Result<()> {
+            log("scheduled-group", "group", 0);
+            Ok(())
+        }
+    }
+
+    let mut cards = listen("scheduled-card");
+    let mut groups = listen("scheduled-group");
+    let app = application("same-schedule", |queues| {
+        queues
+            .schedule("refresh", render("scheduled-card", 1, 3))
+            .every(2.seconds());
+        queues.schedule("refresh", Group {}).every(2.seconds());
+    });
+    start(&app).await;
+    let bullmq = app.resolve::<Bullmq>().await;
+    for name in ["cards", "groups"] {
+        let queue = bullmq.queue(name).await.unwrap();
+        let schedule = queue.get_job_scheduler("refresh").await.unwrap().unwrap();
+        assert_eq!(schedule.name, "render");
+    }
+    expect(&mut cards, "start 3").await;
+    expect(&mut groups, "group").await;
+    stop(&app).await;
+}
+
 #[derive(Serialize, Deserialize)]
 struct Impostor {}
 
 impl Job for Impostor {
     const NAME: &'static str = "render";
+    fn options() -> JobOptions {
+        JobOptions::new().queue("cards")
+    }
     async fn handle(self, _: &Attempt) -> laravel::Result<()> {
         Ok(())
     }
+}
+
+#[tokio::test]
+#[should_panic(expected = "two jobs are named `render` on the queue `cards`")]
+async fn two_jobs_with_the_same_name_on_one_queue_are_refused() {
+    let app = application("collision", |queues| {
+        queues.job::<Render>().job::<Impostor>();
+    });
+    start(&app).await;
 }
 
 #[tokio::test]

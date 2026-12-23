@@ -18,14 +18,13 @@ type Dispatch = fn(Value) -> BoxFuture<'static, Result<()>>;
 #[derive(Clone, Copy)]
 pub(crate) struct Handler {
     pub(crate) job: TypeId,
-    pub(crate) queue: &'static str,
     pub(crate) run: Run,
 }
 
 /// The jobs, queue limits and schedules of the application.
 #[derive(Default)]
 pub struct Queues {
-    pub(crate) jobs: HashMap<&'static str, Handler>,
+    pub(crate) jobs: HashMap<(&'static str, &'static str), Handler>,
     pub(crate) queues: HashMap<&'static str, Queue>,
     pub(crate) schedules: Vec<Schedule>,
     pub(crate) at_start: Vec<(Value, Dispatch)>,
@@ -36,20 +35,20 @@ impl Queues {
     ///
     /// # Panics
     ///
-    /// Panics when another job has the same name.
+    /// Panics when another job type has the same name on the same queue.
     pub fn job<J: Job>(&mut self) -> &mut Self {
+        let queue = J::options().queue;
+        self.queue(queue);
         let handler = Handler {
             job: TypeId::of::<J>(),
-            queue: J::options().queue,
             run: |data, attempt| {
                 Box::pin(async move { serde_json::from_value::<J>(data)?.handle(&attempt).await })
             },
         };
-        self.queue(handler.queue);
-        let registered = self.jobs.entry(J::NAME).or_insert(handler);
+        let registered = self.jobs.entry((queue, J::NAME)).or_insert(handler);
         assert!(
             registered.job == handler.job,
-            "two jobs are named `{}`",
+            "two jobs are named `{}` on the queue `{queue}`",
             J::NAME
         );
         self
