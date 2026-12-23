@@ -8,8 +8,9 @@ use laravel::time::ToSpan;
 use laravel_bullmq::{Attempt, Bullmq, BullmqServiceProvider, Job, JobOptions, Queues};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::sync::Notify;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
-use tokio::time::sleep;
+use tokio::time::{sleep, timeout};
 
 type Entry = (String, u32, Instant);
 
@@ -192,6 +193,116 @@ async fn debounce_runs_the_latest_and_throttle_the_first_and_both_run_once_more(
     })
     .await;
     stop(&app).await;
+}
+
+#[tokio::test]
+async fn a_release_keeps_the_latest_trailing_duplicate() {
+    trailing("release-duplicate", false).await;
+}
+
+#[tokio::test]
+async fn a_retry_keeps_the_latest_trailing_duplicate() {
+    trailing("retry-duplicate", true).await;
+}
+
+async fn trailing(test: &str, retry: bool) {
+    #[derive(Serialize, Deserialize)]
+    struct Update {
+        test: String,
+        version: u32,
+        retry: bool,
+    }
+
+    static RELEASED: AtomicBool = AtomicBool::new(false);
+    impl Job for Update {
+        const NAME: &'static str = "update";
+
+        fn options() -> JobOptions {
+            JobOptions::new()
+                .tries(2)
+                .exponential_backoff(300.milliseconds())
+                .debounce_for(0.seconds())
+        }
+
+        async fn handle(self, attempt: &Attempt) -> laravel::Result<()> {
+            log(&self.test, self.version.to_string(), attempt.number());
+            if self.version == 1
+                && attempt.number() == 1
+                && (self.retry || !RELEASED.swap(true, Ordering::SeqCst))
+            {
+                for version in [2, 3] {
+                    Update {
+                        test: self.test.clone(),
+                        version,
+                        ..self
+                    }
+                    .dispatch()
+                    .await?;
+                }
+                if self.retry {
+                    return Err(laravel::Error::msg("retry"));
+                }
+                attempt.release(300.milliseconds());
+            }
+            Ok(())
+        }
+    }
+
+    let mut entries = listen(test);
+    let app = application(test, |queues| {
+        queues.job::<Update>();
+    });
+    start(&app).await;
+    app.scope(async || {
+        Update {
+            test: test.into(),
+            version: 1,
+            retry,
+        }
+        .dispatch()
+        .await
+        .unwrap()
+    })
+    .await;
+    let resumed = if retry { 2 } else { 1 };
+    for (version, number) in [("1", 1), ("1", resumed), ("3", 1)] {
+        let run = next(&mut entries).await;
+        assert_eq!((run.0.as_str(), run.1), (version, number));
+    }
+    settle(&app, "default", [2, 0, 0, 0]).await;
+    stop(&app).await;
+    assert!(entries.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn a_due_job_waiting_for_the_rate_limit_drops_its_duplicate() {
+    let test = "limited-duplicate";
+    let mut entries = listen(test);
+    let app = application(test, |queues| {
+        queues.job::<Render>();
+        queues.queue("cards").rate_limit(1, 2.seconds());
+    });
+    let queue = app.resolve::<Bullmq>().await.queue("cards").await.unwrap();
+    start(&app).await;
+    queue.rate_limit(3000).await.unwrap();
+    app.scope(async || {
+        render(test, 1, 1)
+            .dispatch()
+            .delay(0.seconds())
+            .await
+            .unwrap();
+        assert_eq!(queue.get_waiting_count().await.unwrap(), 1);
+        render(test, 1, 2).dispatch().await.unwrap();
+        assert!(queue.get_rate_limit_ttl(Some(1)).await.unwrap() > 0);
+        assert_eq!(queue.get_waiting_count().await.unwrap(), 1);
+        assert_eq!(queue.get_delayed_count().await.unwrap(), 0);
+    })
+    .await;
+    expect(&mut entries, "start 1").await;
+    expect(&mut entries, "end 1").await;
+    settle(&app, "cards", [1, 0, 0, 0]).await;
+    stop(&app).await;
+    assert!(entries.try_recv().is_err());
 }
 
 /// Releases three times, fails `fails` times, then finishes.
@@ -467,32 +578,62 @@ fn redis() -> String {
 
 /// A Redis that stops answering without closing the connection, so nothing fails on its own. While `hangs` is set, a connection pauses before each request that contains `text`, and after each answer that does.
 async fn hanging_redis(text: &'static str, hangs: Arc<AtomicBool>, pause: Duration) -> String {
+    proxy(Fault::Hang(text, hangs, pause)).await
+}
+
+#[derive(Clone)]
+enum Fault {
+    Hang(&'static str, Arc<AtomicBool>, Duration),
+    HoldNext {
+        fetched: Arc<Notify>,
+        resume: Arc<Notify>,
+    },
+    RejectRelease(Arc<AtomicBool>),
+}
+
+async fn proxy(fault: Fault) -> String {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("redis://{}", listener.local_addr().unwrap());
     tokio::spawn(async move {
         while let Ok((mut client, _)) = listener.accept().await {
-            let hangs = Arc::clone(&hangs);
+            let fault = fault.clone();
             tokio::spawn(async move {
                 let mut server = tokio::net::TcpStream::connect(redis()).await.unwrap();
                 let (mut request, mut answer) = (vec![0; 65536], vec![0; 65536]);
-                let silent = |bytes: &[u8]| {
-                    hangs.load(Ordering::SeqCst) && String::from_utf8_lossy(bytes).contains(text)
+                let pause = async |bytes: &[u8]| {
+                    if let Fault::Hang(text, hangs, duration) = &fault
+                        && hangs.load(Ordering::SeqCst)
+                        && String::from_utf8_lossy(bytes).contains(text)
+                    {
+                        sleep(*duration).await;
+                    }
                 };
                 loop {
                     tokio::select! {
                         Ok(size @ 1..) = client.read(&mut request) => {
-                            if silent(&request[..size]) {
-                                sleep(pause).await;
+                            pause(&request[..size]).await;
+                            if let Fault::RejectRelease(rejected) = &fault {
+                                let command = String::from_utf8_lossy(&request[..size]);
+                                // moveToDelayed passes the marker immediately before the active list.
+                                if command.split_once(":marker\r\n").and_then(|(_, rest)| rest.lines().nth(1))
+                                    .is_some_and(|key| key.ends_with(":active"))
+                                    && !rejected.swap(true, Ordering::SeqCst) {
+                                    client.write_all(b"-ERR release refused\r\n").await.unwrap();
+                                    continue;
+                                }
                             }
                             server.write_all(&request[..size]).await.unwrap();
                         }
                         Ok(size @ 1..) = server.read(&mut answer) => {
+                            if let Fault::HoldNext { fetched, resume } = &fault
+                                && String::from_utf8_lossy(&answer[..size]).contains("\"test\":\"sigterm-next\"") {
+                                fetched.notify_one();
+                                resume.notified().await;
+                            }
                             if client.write_all(&answer[..size]).await.is_err() {
                                 return;
                             }
-                            if silent(&answer[..size]) {
-                                sleep(pause).await;
-                            }
+                            pause(&answer[..size]).await;
                         }
                         else => return,
                     }
@@ -501,6 +642,128 @@ async fn hanging_redis(text: &'static str, hangs: Arc<AtomicBool>, pause: Durati
         }
     });
     url
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn sigterm_during_handoff_leaves_the_next_job_for_another_worker() {
+    const CHILD: &str = "BULLMQ_SIGTERM_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let status = tokio::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "sigterm_during_handoff_leaves_the_next_job_for_another_worker",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .kill_on_drop(true)
+            .status()
+            .await
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+
+    let fetched = Arc::new(Notify::new());
+    let resume = Arc::new(Notify::new());
+    let url = proxy(Fault::HoldNext {
+        fetched: fetched.clone(),
+        resume: resume.clone(),
+    })
+    .await;
+    let configure = |queues: &mut Queues| {
+        queues.job::<FirstRun>().job::<Long>();
+    };
+    let server = application_on(&url, "sigterm", configure);
+    let workers = server.resolve::<Bullmq>().await;
+    let app = application("sigterm", configure);
+    let mut first = listen("sigterm");
+    let mut second = listen("sigterm-next");
+    app.scope(async || {
+        FirstRun {
+            test: "sigterm".into(),
+        }
+        .dispatch()
+        .await
+        .unwrap();
+        Long {
+            test: "sigterm-next".into(),
+            ms: 0,
+        }
+        .dispatch()
+        .await
+        .unwrap();
+    })
+    .await;
+
+    let signal = async {
+        fetched.notified().await;
+        assert!(workers.is_ready());
+        assert!(
+            std::process::Command::new("sh")
+                .args(["-c", "kill -TERM \"$1\"", "sh"])
+                .arg(std::process::id().to_string())
+                .status()
+                .unwrap()
+                .success()
+        );
+        while workers.is_ready() {
+            tokio::task::yield_now().await;
+        }
+        resume.notify_one();
+    };
+    timeout(Duration::from_secs(12), async {
+        let (result, ()) = tokio::join!(server.serve("127.0.0.1:0"), signal);
+        result.unwrap();
+    })
+    .await
+    .unwrap();
+    expect(&mut first, "start").await;
+    expect(&mut first, "end").await;
+    assert!(
+        second.try_recv().is_err(),
+        "the stopping server ran the second job"
+    );
+    assert_eq!(counts(&app, "default").await[2], 0);
+    start(&app).await;
+    assert_eq!(next(&mut second).await.1, 1);
+    settle(&app, "default", [2, 0, 0, 0]).await;
+    stop(&app).await;
+}
+
+#[tokio::test]
+async fn another_worker_finishes_a_job_when_redis_refuses_its_release() {
+    let test = "failed-release";
+    let mut entries = listen(test);
+    let rejected = Arc::new(AtomicBool::new(false));
+    let url = proxy(Fault::RejectRelease(rejected.clone())).await;
+    let configure = |queues: &mut Queues| {
+        queues.job::<Long>();
+        queues.queue("default").lock_for(2.seconds());
+    };
+    let old = application_on(&url, test, configure);
+    let app = application(test, configure);
+    start(&old).await;
+    app.scope(async || {
+        Long {
+            test: test.into(),
+            ms: 1500,
+        }
+        .dispatch()
+        .await
+        .unwrap()
+    })
+    .await;
+    assert_eq!(next(&mut entries).await.1, 1);
+    timeout(Duration::from_secs(5), stop(&old)).await.unwrap();
+    assert!(rejected.load(Ordering::SeqCst));
+    assert!(!old.resolve::<Bullmq>().await.is_ready());
+    assert_eq!(counts(&app, "default").await, [0, 0, 1, 0]);
+    start(&app).await;
+    assert_eq!(next(&mut entries).await.1, 1);
+    settle(&app, "default", [1, 0, 0, 0]).await;
+    stop(&app).await;
+    assert!(entries.try_recv().is_err());
 }
 
 #[tokio::test]
@@ -714,6 +977,96 @@ async fn global_limits_hold_across_processes_and_each_job_has_its_own_context() 
     for app in &apps {
         stop(app).await;
     }
+}
+
+#[tokio::test]
+async fn on_finish_runs_in_its_own_job_even_when_another_finishes_first() {
+    #[derive(Serialize, Deserialize)]
+    struct Finish(u32);
+
+    static RESUME: Notify = Notify::const_new();
+    impl Job for Finish {
+        const NAME: &'static str = "finish";
+
+        async fn handle(self, _: &Attempt) -> laravel::Result<()> {
+            laravel::context::add("owner", self.0);
+            laravel::context::on_finish(async move || {
+                log(
+                    "finish",
+                    format!("finish {}", self.0),
+                    laravel::context::get("owner").unwrap(),
+                );
+                Ok(())
+            });
+            if self.0 == 1 {
+                log("finish", "waiting", 1);
+                RESUME.notified().await;
+            }
+            Ok(())
+        }
+    }
+
+    let mut entries = listen("finish");
+    let app = application("finish", |queues| {
+        queues.job::<Finish>();
+        queues.queue("default").concurrency(2);
+    });
+    start(&app).await;
+    app.scope(async || {
+        Finish(1).dispatch().await.unwrap();
+        expect(&mut entries, "waiting").await;
+        Finish(2).dispatch().await.unwrap();
+        settle(&app, "default", [1, 0, 1, 0]).await;
+        let second = entries.try_recv().unwrap();
+        assert_eq!((second.0.as_str(), second.1), ("finish 2", 2));
+        assert!(entries.try_recv().is_err());
+        RESUME.notify_one();
+        settle(&app, "default", [2, 0, 0, 0]).await;
+        let first = entries.try_recv().unwrap();
+        assert_eq!((first.0.as_str(), first.1), ("finish 1", 1));
+    })
+    .await;
+    stop(&app).await;
+    assert!(entries.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn vienna_midnight_is_23_utc_in_winter_and_22_utc_in_summer() {
+    let app = application("vienna", |queues| {
+        for (id, pattern) in [("winter", "0 0 15 1 *"), ("summer", "0 0 15 7 *")] {
+            queues
+                .schedule(id, Sweep {})
+                .cron(pattern)
+                .timezone("Europe/Vienna");
+        }
+    });
+    start(&app).await;
+    let queue = app.resolve::<Bullmq>().await.queue("sweep").await.unwrap();
+    for (id, month, hour) in [("winter", 1, 23), ("summer", 7, 22)] {
+        let next = queue
+            .get_job_scheduler(id)
+            .await
+            .unwrap()
+            .unwrap()
+            .next
+            .unwrap();
+        let utc = laravel::time::Timestamp::from_millisecond(i64::try_from(next).unwrap())
+            .unwrap()
+            .in_tz("UTC")
+            .unwrap();
+        assert_eq!(
+            (
+                utc.month(),
+                utc.day(),
+                utc.hour(),
+                utc.minute(),
+                utc.second()
+            ),
+            (month, 14, hour, 0, 0),
+            "{id}: {utc}"
+        );
+    }
+    stop(&app).await;
 }
 
 /// Has no data, which BullMQ stores as nothing.
