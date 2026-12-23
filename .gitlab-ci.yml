@@ -29,6 +29,8 @@ install:
 lint:
   stage: build
   extends: .rust-lint
+  variables:
+    RUST_LINT_ARGS: --workspace --all-targets --all-features
   needs:
     - install
 
@@ -40,6 +42,7 @@ test:
       alias: valkey
   variables:
     REDIS_URL: redis://valkey:6379
+    RUST_TEST_ARGS: --workspace --all-features
   needs:
     - install
 
