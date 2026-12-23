@@ -5,7 +5,9 @@ use std::time::{Duration, Instant};
 use laravel::Application;
 use laravel::config::Env;
 use laravel::time::ToSpan;
-use laravel_bullmq::{Attempt, Bullmq, BullmqServiceProvider, Job, JobOptions, Queues};
+use laravel_bullmq::{
+    Attempt, Bullmq, BullmqConfig, BullmqServiceProvider, Job, JobOptions, Queues,
+};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::Notify;
@@ -1338,6 +1340,44 @@ async fn wrong_settings_are_refused_before_redis_changes() {
             assert_eq!(limit.get_global_concurrency().await.unwrap(), None);
         })
         .await;
+    }
+}
+
+#[tokio::test]
+async fn durations_need_a_unit() {
+    let application = |settings: &[(&str, &str)]| {
+        let required = [
+            ("REDIS_URL", "redis://127.0.0.1:6379"),
+            ("QUEUE_PREFIX", "durations"),
+        ];
+        Application::configure()
+            .replace_env(Env::from_iter(required.iter().chain(settings).copied()))
+            .with_providers(|providers| {
+                providers.add(BullmqServiceProvider(|_: &mut Queues, _: &_| {}));
+            })
+            .try_create()
+    };
+    application(&[
+        ("QUEUE_RETENTION_COMPLETED", "90m"),
+        ("QUEUE_RETENTION_FAILED", "1d"),
+        ("QUEUE_DRAIN_TIMEOUT", "1m 30s"),
+    ])
+    .unwrap()
+    .scope(async || {
+        let config = laravel::config();
+        let config = config.section::<BullmqConfig>();
+        assert_eq!(*config.completed, Duration::from_secs(5400));
+        assert_eq!(*config.failed, Duration::from_secs(86_400));
+        assert_eq!(*config.drain, Duration::from_secs(90));
+    })
+    .await;
+    for name in [
+        "QUEUE_RETENTION_COMPLETED",
+        "QUEUE_RETENTION_FAILED",
+        "QUEUE_DRAIN_TIMEOUT",
+    ] {
+        let error = application(&[(name, "86400")]).err().unwrap();
+        assert!(error.to_string().contains(name), "{error}");
     }
 }
 

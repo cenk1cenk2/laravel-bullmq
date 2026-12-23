@@ -40,14 +40,14 @@ pub struct BullmqConfig {
     #[env("QUEUE_PREFIX", required)]
     pub prefix: String,
     /// How long completed jobs are kept.
-    #[env("QUEUE_RETENTION_COMPLETED", seconds, default = 3600)]
-    pub completed: Duration,
+    #[env("QUEUE_RETENTION_COMPLETED", default = Duration::from_hours(1).into())]
+    pub completed: humantime::Duration,
     /// How long failed jobs are kept.
-    #[env("QUEUE_RETENTION_FAILED", seconds, default = 604_800)]
-    pub failed: Duration,
+    #[env("QUEUE_RETENTION_FAILED", default = Duration::from_hours(7 * 24).into())]
+    pub failed: humantime::Duration,
     /// How long the running jobs get to finish at shutdown.
-    #[env("QUEUE_DRAIN_TIMEOUT", seconds, default = 15)]
-    pub drain: Duration,
+    #[env("QUEUE_DRAIN_TIMEOUT", default = Duration::from_secs(15).into())]
+    pub drain: humantime::Duration,
 }
 
 /// Runs the application's jobs inside its server process.
@@ -151,8 +151,8 @@ impl Bullmq {
             .get(name)
             .ok_or_else(|| laravel::Error::msg(format!("the queue `{name}` isn't registered")))?;
         let defaults = Defaults {
-            remove_on_complete: Some(keep(self.config.completed)),
-            remove_on_fail: Some(keep(self.config.failed)),
+            remove_on_complete: Some(keep(*self.config.completed)),
+            remove_on_fail: Some(keep(*self.config.failed)),
             ..Default::default()
         };
         let options = QueueOptions {
@@ -376,8 +376,8 @@ impl Bullmq {
             stalled_interval: millis(lock),
             skip_lock_renewal: true,
             autorun: false,
-            remove_on_complete: Some(keep(self.config.completed)),
-            remove_on_fail: Some(keep(self.config.failed)),
+            remove_on_complete: Some(keep(*self.config.completed)),
+            remove_on_fail: Some(keep(*self.config.failed)),
             ..Default::default()
         };
 
@@ -389,7 +389,7 @@ impl Bullmq {
         self.stopping.cancel();
         let workers = std::mem::take(&mut self.running.lock().await.workers);
         join_all(workers.iter().map(|(name, worker)| async move {
-            if let Err(error) = worker.close(millis(self.config.drain)).await {
+            if let Err(error) = worker.close(millis(*self.config.drain)).await {
                 tracing::error!(queue = name, %error, "Failed to close the worker.");
             }
             let running = worker.active_count().await;

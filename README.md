@@ -7,7 +7,7 @@ This is its own job API. It isn't a driver for Laravel's queue, so `queue:work`,
 ## Installation
 
 ```shell
-cargo add laravel-bullmq@1
+cargo add laravel-bullmq@2
 ```
 
 ## Define a job
@@ -148,9 +148,11 @@ bullmq.register_metrics(&mut registry);
 | --- | --- | --- |
 | `REDIS_URL` | Redis or Valkey | required |
 | `QUEUE_PREFIX` | Prefix of every key. Applications that share a Redis need their own | required |
-| `QUEUE_RETENTION_COMPLETED` | Seconds that completed jobs are kept | `3600` |
-| `QUEUE_RETENTION_FAILED` | Seconds that failed jobs are kept | `604800` |
-| `QUEUE_DRAIN_TIMEOUT` | Seconds that running jobs get at shutdown. Keep it below `SERVER_SHUTDOWN_TIMEOUT` | `15` |
+| `QUEUE_RETENTION_COMPLETED` | How long completed jobs are kept | `1h` |
+| `QUEUE_RETENTION_FAILED` | How long failed jobs are kept | `7d` |
+| `QUEUE_DRAIN_TIMEOUT` | How long running jobs get at shutdown. Keep it below Laravel's `SERVER_SHUTDOWN_TIMEOUT`, which is in seconds | `15s` |
+
+Durations need a unit, such as `30s`, `24h` or `7d`. The application doesn't start with a bare number.
 
 ## Development
 
