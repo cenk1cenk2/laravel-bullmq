@@ -340,7 +340,7 @@ impl Job for Flaky {
         }
         if attempt.number() <= self.fails {
             assert!(!self.panics, "asked to");
-            return Err(laravel::Error::msg("down"));
+            return Err(anyhow::anyhow!("down").context("read document").into());
         }
         Ok(())
     }
@@ -417,6 +417,9 @@ async fn a_release_uses_no_try_and_errors_back_off_until_the_last_try() {
             ),
             (1, 1)
         );
+        let failed = queue.get_failed(0, 0).await.unwrap();
+        let reason = failed[0].failed_reason();
+        assert!(reason.contains("read document: down"), "{reason}");
         assert!(entries.try_recv().is_err());
     })
     .await;

@@ -307,8 +307,9 @@ impl Bullmq {
                     (Ok(()), None) => Ok(serde_json::Value::Null),
                     (Ok(()), Some(wait)) => Err(release(&job, wait).await),
                     (Err(error), _) => {
+                        let error = format!("{error:#}");
                         tracing::error!(job = job.name(), id = job.id(), attempt = attempt.number(), last = attempt.is_last(), %error, "The job failed.");
-                        Err(bullmq::Error::ProcessingError(error.to_string()))
+                        Err(bullmq::Error::ProcessingError(error))
                     }
                 }
             }
