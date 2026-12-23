@@ -60,6 +60,8 @@ The server starts the workers and stops them at shutdown. `Bullmq::is_ready` say
 
 `queues.at_start(FirstRun {})` dispatches a job each time a process starts, unless an earlier one still waits or runs. It isn't once per deployment, and a start that got no answer from Redis repeats it, so the job has to be safe to repeat.
 
+A worker looks up `Job::NAME` within its queue. For example, `cards` and `boards` can each have a `render` job. Registering two different job types as `render` on the same queue panics when the workers start. The server reports the error and keeps serving HTTP, but no workers start and the queue readiness check never succeeds.
+
 A queue belongs to one application, because its worker fails the jobs that it doesn't know.
 
 Stop the old processes before you start a version that adds a job or changes a limit or schedule. When both run, the old one can fail the new job or write its old settings back.

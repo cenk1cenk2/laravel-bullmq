@@ -162,20 +162,18 @@ impl Bullmq {
 
     pub(crate) fn queue_of<J: Job>(
         &self,
+        queue: &'static str,
     ) -> laravel::Result<impl Future<Output = laravel::Result<bullmq::Queue>>> {
-        let handler = self
-            .queues
+        self.queues
             .jobs
-            .get(J::NAME)
-            .filter(|handler| handler.job == TypeId::of::<J>());
-        let queue = handler
+            .get(&(queue, J::NAME))
+            .filter(|handler| handler.job == TypeId::of::<J>())
             .ok_or_else(|| {
                 laravel::Error::msg(format!(
-                    "the job `{}` isn't registered: add it to the `BullmqServiceProvider`",
+                    "the job `{}` isn't registered on the queue `{queue}`: add it to the `BullmqServiceProvider`",
                     J::NAME
                 ))
-            })?
-            .queue;
+            })?;
 
         Ok(self.queue(queue))
     }
@@ -268,8 +266,8 @@ impl Bullmq {
             self.queues
                 .jobs
                 .iter()
-                .filter(|(_, handler)| handler.queue == name)
-                .map(|(name, handler)| (*name, handler.run))
+                .filter(|((queue, _), _)| *queue == name)
+                .map(|((_, job), handler)| (*job, handler.run))
                 .collect(),
         );
         let processor = move |job: bullmq::Job, _| {
@@ -287,6 +285,7 @@ impl Bullmq {
                 };
                 let Ok(Ok(deadline)) = timeout(lock / 3, renew(&job, lock)).await else {
                     tracing::error!(
+                        queue = name,
                         job = job.name(),
                         id = job.id(),
                         "Left the job to the next worker, because its lock isn't confirmed."
@@ -299,7 +298,7 @@ impl Bullmq {
                 let outcome = tokio::select! {
                     outcome = AssertUnwindSafe(context.run_work(run(job.data().clone(), Arc::clone(&attempt)))).catch_unwind() => outcome.unwrap_or_else(|_| Err(laravel::Error::msg("the job panicked"))),
                     () = lost(&job, lock, deadline) => {
-                        tracing::error!(job = job.name(), id = job.id(), "Stopped the job, because its lock is lost.");
+                        tracing::error!(queue = name, job = job.name(), id = job.id(), "Stopped the job, because its lock is lost.");
                         return Err(bullmq::Error::Delayed);
                     }
                 };
@@ -308,7 +307,7 @@ impl Bullmq {
                     (Ok(()), Some(wait)) => Err(release(&job, wait).await),
                     (Err(error), _) => {
                         let error = format!("{error:#}");
-                        tracing::error!(job = job.name(), id = job.id(), attempt = attempt.number(), last = attempt.is_last(), %error, "The job failed.");
+                        tracing::error!(queue = name, job = job.name(), id = job.id(), attempt = attempt.number(), last = attempt.is_last(), %error, "The job failed.");
                         Err(bullmq::Error::ProcessingError(error))
                     }
                 }
@@ -358,7 +357,7 @@ impl Bullmq {
 /// Puts the job back without using up a try. The stalled check recovers a job whose move failed.
 async fn release(job: &bullmq::Job, wait: Duration) -> bullmq::Error {
     if let Err(error) = job.move_to_delayed(millis(now() + wait)).await {
-        tracing::error!(job = job.name(), id = job.id(), %error, "Failed to release the job.");
+        tracing::error!(queue = job.queue_name(), job = job.name(), id = job.id(), %error, "Failed to release the job.");
     }
 
     bullmq::Error::Delayed
@@ -380,7 +379,7 @@ async fn lost(job: &bullmq::Job, lock: Duration, mut deadline: Instant) {
             Ok(Ok(renewed)) => deadline = renewed,
             Err(_) | Ok(Err(bullmq::Error::JobLocked(_))) => return,
             Ok(Err(error)) => {
-                tracing::warn!(job = job.name(), id = job.id(), %error, "Failed to renew the lock of the job.")
+                tracing::warn!(queue = job.queue_name(), job = job.name(), id = job.id(), %error, "Failed to renew the lock of the job.")
             }
         }
     }

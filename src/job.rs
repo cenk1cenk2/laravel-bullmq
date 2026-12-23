@@ -18,7 +18,7 @@ pub trait Job: Serialize + DeserializeOwned + Send + Sync + 'static {
     /// The name that the queue stores the job under and finds it by.
     const NAME: &'static str;
 
-    /// The job's queue, retries and duplicates. Runs on each dispatch, so it can read the config.
+    /// The job's queue, retries and duplicates. Runs on each dispatch, so it can read the config. The queue must stay the same while the application runs.
     fn options() -> JobOptions {
         JobOptions::new()
     }
@@ -159,7 +159,7 @@ impl<J: Job> PendingDispatch<J> {
 
     async fn send(self) -> Result<()> {
         let bullmq = laravel::resolve::<Bullmq>().await?;
-        let queue = bullmq.queue_of::<J>()?;
+        let queue = bullmq.queue_of::<J>(self.options.queue)?;
         let (replace, last, wait) = match self.options.duplicates {
             Duplicates::Run => (None, None, Duration::ZERO),
             Duplicates::Debounce(delay) => (Some(true), Some(true), delay),
