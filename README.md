@@ -97,6 +97,51 @@ Dispatches of one job with the same `deduplication_id` are duplicates. The job's
 - A job that loses its lock is stopped at its next await, because another process may own it. Every step has to be safe to repeat.
 - A long job can wait for `attempt.stopping()` at the points where it can resume, and release itself to the next process.
 
+## Tracing
+
+The `opentelemetry` feature gives every attempt of a job a span, which Laravel exports with the rest of the application's traces. It turns on the feature of the same name in `laravel-rust`, and the `OTEL_*` variables configure the export as there.
+
+```shell
+cargo add laravel-bullmq --features opentelemetry
+```
+
+- The span has the name of the job, the attributes of a job on Laravel's own queue, and an `outcome` from the table below.
+- Every attempt starts a trace of its own. It isn't linked to the trace of its dispatch, because `bullmq-official` doesn't support telemetry yet.
+
+## Metrics
+
+The `metrics` feature counts and times the attempts of all jobs, so a job doesn't have to do it itself.
+
+```shell
+cargo add laravel-bullmq --features metrics
+cargo add prometheus-client@0.26
+```
+
+| Metric | Labels | Meaning |
+| --- | --- | --- |
+| `laravel_bullmq_job_attempts_total` | `queue`, `job_name`, `outcome` | Attempts that ended |
+| `laravel_bullmq_job_attempt_duration_seconds` | `queue`, `job_name` | How long they ran, with buckets from 5 milliseconds to 1 hour |
+
+| Outcome | Meaning |
+| --- | --- |
+| `completed` | The job is done |
+| `released` | The job put itself back without using up a try |
+| `retried` | An error or a panic, with tries left |
+| `failed` | An error or a panic on the last try |
+| `lost` | Stopped, because another process may own the job |
+
+The outcome is what the worker decided. When Redis then refuses the change, the error is in the log and another worker takes the job later. An attempt counts when it ends, so a process that is killed doesn't count the jobs it was running. Every registered job starts at zero.
+
+The crate opens no port and has no global registry. The application registers the metrics once, next to its own, in a registry of [`prometheus-client`](https://crates.io/crates/prometheus-client). It has to depend on the same 0.x version of that crate as this one:
+
+```rust
+let mut registry = Registry::default();
+http.register(&mut registry);
+bullmq.register_metrics(&mut registry);
+```
+
+[`examples/metrics.rs`](examples/metrics.rs) is an application with metrics of its own and an endpoint for Prometheus.
+
 ## Settings
 
 | Variable | Meaning | Default |
@@ -109,6 +154,6 @@ Dispatches of one job with the same `deduplication_id` are duplicates. The job's
 
 ## Development
 
-Fetch dependencies with `task install`. Use `task format` to apply Clippy fixes and rustfmt, `task lint` to check both, and `task test` to run nextest. Use a disposable Redis or Valkey at `REDIS_URL`, by default `redis://127.0.0.1:6379`. Run `hk install` to format before commit and lint and test before push.
+Fetch dependencies with `task install`. Use `task format` to apply Clippy fixes and rustfmt, `task lint` to check both, and `task test` to run nextest. Use a disposable Redis or Valkey at `REDIS_URL`, by default `redis://127.0.0.1:6379`. `cargo nextest run --all-features` also tests tracing and metrics. Run `hk install` to format before commit and lint and test before push.
 
 `task build` builds the library for debugging. `task release` builds an optimized library without publishing it. Use `task update` to update dependencies and `task clean` to remove build output. The shared `task run` needs an application binary. This crate only provides a library and an example server.

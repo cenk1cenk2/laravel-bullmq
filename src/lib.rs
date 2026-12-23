@@ -1,7 +1,11 @@
 //! Laravel-style jobs on BullMQ for Laravel Rust applications.
 
 mod job;
+#[cfg(feature = "metrics")]
+mod metrics;
 mod queues;
+#[cfg(feature = "opentelemetry")]
+mod trace;
 
 use std::any::TypeId;
 use std::collections::HashMap;
@@ -115,6 +119,8 @@ pub struct Bullmq {
     ready: AtomicBool,
     stops: AtomicBool,
     stopping: CancellationToken,
+    #[cfg(feature = "metrics")]
+    metrics: metrics::Metrics,
 }
 
 impl Bullmq {
@@ -126,6 +132,8 @@ impl Bullmq {
             .collect();
 
         Self {
+            #[cfg(feature = "metrics")]
+            metrics: metrics::Metrics::new(&queues),
             config,
             queues,
             open,
@@ -158,6 +166,12 @@ impl Bullmq {
             .get_or_try_init(|| bullmq::Queue::with_options(name, options))
             .await?
             .clone())
+    }
+
+    /// Adds the metrics of all queues to the application's registry. Call it once, where the application registers its own metrics. It needs no Redis.
+    #[cfg(feature = "metrics")]
+    pub fn register_metrics(&self, registry: &mut prometheus_client::registry::Registry) {
+        self.metrics.register(registry);
     }
 
     pub(crate) fn queue_of<J: Job>(
@@ -262,6 +276,8 @@ impl Bullmq {
     async fn worker(&self, name: &'static str, settings: &Queue) -> laravel::Result<Worker> {
         let context = current()?;
         let (stopping, lock) = (self.stopping.clone(), settings.lock);
+        #[cfg(feature = "metrics")]
+        let metrics = self.metrics.clone();
         let handlers: Arc<HashMap<_, _>> = Arc::new(
             self.queues
                 .jobs
@@ -275,6 +291,8 @@ impl Bullmq {
             // TODO: @cenk1cenk2 drop laravel-rust-core once laravel-rust can open a new context publicly
             let context = context.of_application();
             let attempt = Arc::new(Attempt::new(job.clone(), stopping.clone()));
+            #[cfg(feature = "metrics")]
+            let metrics = metrics.clone();
 
             async move {
                 let Some(run) = run else {
@@ -295,22 +313,59 @@ impl Bullmq {
                 if attempt.is_stopping() {
                     return Err(release(&job, Duration::ZERO).await);
                 }
-                let outcome = tokio::select! {
-                    outcome = AssertUnwindSafe(context.run_work(run(job.data().clone(), Arc::clone(&attempt)))).catch_unwind() => outcome.unwrap_or_else(|_| Err(laravel::Error::msg("the job panicked"))),
-                    () = lost(&job, lock, deadline) => {
-                        tracing::error!(queue = name, job = job.name(), id = job.id(), "Stopped the job, because its lock is lost.");
-                        return Err(bullmq::Error::Delayed);
+                let work = async {
+                    #[cfg(feature = "metrics")]
+                    let started = Instant::now();
+                    let result = tokio::select! {
+                        result = AssertUnwindSafe(context.run_work(run(job.data().clone(), Arc::clone(&attempt)))).catch_unwind() => Some(result.unwrap_or_else(|_| Err(laravel::Error::msg("the job panicked")))),
+                        () = lost(&job, lock, deadline) => None,
+                    };
+                    #[cfg(any(feature = "metrics", feature = "opentelemetry"))]
+                    let outcome = Outcome::of(result.as_ref(), &attempt);
+                    #[cfg(feature = "metrics")]
+                    {
+                        let (queue, job_name) = (name, job.name().to_owned());
+                        metrics
+                            .duration
+                            .get_or_create(&metrics::JobLabels {
+                                queue,
+                                job_name: job_name.clone(),
+                            })
+                            .observe(started.elapsed().as_secs_f64());
+                        metrics
+                            .attempts
+                            .get_or_create(&metrics::AttemptLabels {
+                                queue,
+                                job_name,
+                                outcome,
+                            })
+                            .inc();
+                    }
+                    #[cfg(feature = "opentelemetry")]
+                    trace::end(outcome, result.as_ref());
+                    match (result, attempt.released()) {
+                        (None, _) => {
+                            tracing::error!(
+                                queue = name,
+                                job = job.name(),
+                                id = job.id(),
+                                "Stopped the job, because its lock is lost."
+                            );
+                            Err(bullmq::Error::Delayed)
+                        }
+                        (Some(Ok(())), None) => Ok(serde_json::Value::Null),
+                        (Some(Ok(())), Some(wait)) => Err(release(&job, wait).await),
+                        (Some(Err(error)), _) => {
+                            let error = format!("{error:#}");
+                            tracing::error!(queue = name, job = job.name(), id = job.id(), attempt = attempt.number(), last = attempt.is_last(), %error, "The job failed.");
+                            Err(bullmq::Error::ProcessingError(error))
+                        }
                     }
                 };
-                match (outcome, attempt.released()) {
-                    (Ok(()), None) => Ok(serde_json::Value::Null),
-                    (Ok(()), Some(wait)) => Err(release(&job, wait).await),
-                    (Err(error), _) => {
-                        let error = format!("{error:#}");
-                        tracing::error!(queue = name, job = job.name(), id = job.id(), attempt = attempt.number(), last = attempt.is_last(), %error, "The job failed.");
-                        Err(bullmq::Error::ProcessingError(error))
-                    }
-                }
+                #[cfg(feature = "opentelemetry")]
+                let work = trace::traced(trace::span(name, &job, &attempt), work);
+
+                work.await
             }
         };
         let options = WorkerOptions {
@@ -350,6 +405,53 @@ impl Bullmq {
         RedisConnectionOptions {
             url: self.config.url.clone(),
             ..Default::default()
+        }
+    }
+}
+
+/// What the worker decided at the end of an attempt. Redis may still refuse it.
+#[cfg(any(feature = "metrics", feature = "opentelemetry"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum Outcome {
+    Completed,
+    /// Put back without using up a try.
+    Released,
+    /// Failed with tries left.
+    Retried,
+    /// Failed for good.
+    Failed,
+    /// Stopped, because another worker may own the job.
+    Lost,
+}
+
+#[cfg(any(feature = "metrics", feature = "opentelemetry"))]
+impl Outcome {
+    #[cfg(feature = "metrics")]
+    const ALL: [Self; 5] = [
+        Self::Completed,
+        Self::Released,
+        Self::Retried,
+        Self::Failed,
+        Self::Lost,
+    ];
+
+    fn of(result: Option<&laravel::Result<()>>, attempt: &Attempt) -> Self {
+        match result {
+            None => Self::Lost,
+            Some(Ok(())) if attempt.released().is_some() => Self::Released,
+            Some(Ok(())) => Self::Completed,
+            Some(Err(_)) if attempt.is_last() => Self::Failed,
+            Some(Err(_)) => Self::Retried,
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Completed => "completed",
+            Self::Released => "released",
+            Self::Retried => "retried",
+            Self::Failed => "failed",
+            Self::Lost => "lost",
         }
     }
 }
