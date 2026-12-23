@@ -1,0 +1,6 @@
+module.exports = {
+  plugins: [
+    "@cenk1cenk2/semantic-release-config/presets/cargo",
+    "@semantic-release/gitlab",
+  ],
+};
