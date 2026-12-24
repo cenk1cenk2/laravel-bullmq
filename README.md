@@ -7,74 +7,127 @@ This is its own job API. It isn't a driver for Laravel's queue, so `queue:work`,
 ## Installation
 
 ```shell
-cargo add laravel-bullmq@2
+cargo add laravel-bullmq@3
 ```
 
-## Define a job
+## Define, register and dispatch a job
 
 ```rust
+use laravel::config::Config;
+use laravel::foundation::ApplicationBuilder;
 use laravel::prelude::*;
-use laravel_bullmq::{Attempt, Job, JobOptions};
+use laravel_bullmq::chrono_tz::Tz;
+use laravel_bullmq::{Attempt, Job, JobOptions, Queues, Repeat, ServiceProvider};
 use serde::{Deserialize, Serialize};
 
+#[derive(strum::IntoStaticStr)]
+#[strum(serialize_all = "kebab-case")]
+enum Queue {
+    Cards,
+}
+
 #[derive(Serialize, Deserialize)]
-struct RenderCard {
+struct RenderCardJob {
     key: String,
 }
 
-impl Job for RenderCard {
+impl Job for RenderCardJob {
     const NAME: &'static str = "render-card";
 
     fn options() -> JobOptions {
-        JobOptions::new().queue("cards").tries(5).exponential_backoff(1.seconds()).debounce_for(2.seconds())
+        JobOptions::new()
+            .queue(Queue::Cards)
+            .tries(5)
+            .exponential_backoff(1.seconds())
+            .debounce_for(2.seconds())
     }
 
     fn deduplication_id(&self) -> String {
         self.key.clone()
     }
 
-    async fn handle(self, _: &Attempt) -> laravel::Result<()> {
-        laravel::resolve::<Cards>().await?.render(&self.key).await
+    async fn handle(self, attempt: &Attempt) -> laravel::Result<()> {
+        tracing::info!(key = self.key, attempt = attempt.number(), "Rendered the card.");
+
+        Ok(())
     }
 }
-```
 
-## Register and run it
+fn queues(queues: &mut Queues, _: &Config) -> laravel::Result<()> {
+    queues.job::<RenderCardJob>();
+    queues.queue(Queue::Cards).concurrency(5).rate_limit(10, 1.seconds());
 
-```rust
-use laravel::config::Config;
-use laravel_bullmq::{BullmqServiceProvider, Queues};
+    let board = RenderCardJob { key: "board".to_owned() };
+    let midnight = Repeat::cron("0 0 * * *".parse()?, Tz::Europe__Vienna);
+    queues.schedule("midnight", board, midnight);
 
-fn queues(queues: &mut Queues, _: &Config) {
-    queues.job::<RenderCard>();
-    queues.queue("cards").concurrency(5).rate_limit(10, 1.seconds());
-    queues.schedule("midnight", RotateBoard {}).cron("0 0 * * *").timezone("Europe/Vienna");
+    Ok(())
 }
 
-laravel::Application::configure().with_providers(|providers| {
-    providers.add(BullmqServiceProvider(queues));
-})
+async fn render(Params(key): Params<String>) -> laravel::Result<&'static str> {
+    RenderCardJob { key }.dispatch().await?;
+
+    Ok("queued")
+}
+
+fn application() -> ApplicationBuilder {
+    laravel::Application::configure()
+        .with_providers(|providers| {
+            providers.add(ServiceProvider::new(queues));
+        })
+        .with_routing(|routing, _| {
+            routing.api(|route| {
+                route.post("/cards/{key}", render);
+            });
+        })
+}
 ```
 
-The server starts the workers and stops them at shutdown. `Bullmq::is_ready` says whether they started, for a readiness probe. It doesn't notice when Redis goes away later. [`examples/server.rs`](examples/server.rs) is a complete application.
+[`examples/server.rs`](https://gitlab.kilic.dev/libraries/laravel-bullmq/-/blob/main/examples/server.rs) is a complete application.
 
-`queues.at_start(FirstRun {})` dispatches a job each time a process starts, unless an earlier one still waits or runs. It isn't once per deployment, and a start that got no answer from Redis repeats it, so the job has to be safe to repeat.
+### Names
 
-A worker looks up `Job::NAME` within its queue. For example, `cards` and `boards` can each have a `render` job. Registering two different job types as `render` on the same queue panics when the workers start. The server reports the error and keeps serving HTTP, but no workers start and the queue readiness check never succeeds.
+A queue is named by a string or by the application's own enum, as above with `strum`. The id of a schedule is anything that implements `Display`, so it can be put together at runtime. Name every queue and job explicitly, because Redis keeps the names. `Job::NAME` is a constant, which an enum with strum's `const_into_str` can fill: `const NAME: &'static str = JobName::RenderCard.into_str();`.
 
-A queue belongs to one application, because its worker fails the jobs that it doesn't know.
+A worker looks up `Job::NAME` within its queue. For example, `cards` and `boards` can each have a `render` job.
+
+A queue belongs to one application, because its worker fails the jobs that it doesn't know. All jobs here are ordinary BullMQ jobs, so a program in another language can add some to the queue, with the name and data that the application registered.
+
+### Start and shutdown
+
+The application doesn't start with a mistake in its registration, such as a limit of zero or two jobs of the same name on one queue. The error says what to correct.
+
+The server starts the workers and stops them at shutdown. `Bullmq::is_ready` says whether they started, for a readiness probe. When Redis can't be reached at the start, the server keeps running and tries again. `is_ready` doesn't notice when Redis goes away later.
+
+`queues.at_start(job)` dispatches a job each time a process starts, unless an earlier one still waits or runs. It isn't once per deployment, and a start that got no answer from Redis repeats it, so the job has to be safe to repeat.
 
 Stop the old processes before you start a version that adds a job or changes a limit or schedule. When both run, the old one can fail the new job or write its old settings back.
 
 Limits and schedules are written at start. When Redis loses its data, restart the application to set them again.
 
-## Dispatch it
+### Dispatches and errors
+
+A dispatch can wait, and it can replace the job's rule for duplicates. Its error is a `laravel_bullmq::Error`, as everywhere in this crate. `?` turns it into a `laravel::Error` or an `anyhow::Error`:
 
 ```rust
-RenderCard { key }.dispatch().await?;
-RenderCard { key }.dispatch().delay(10.seconds()).await?;
-RenderCard { key }.dispatch().throttle_for(1.minutes()).await?;
+use laravel::prelude::*;
+use laravel_bullmq::{Error, Job};
+
+async fn remind(job: impl Job) -> anyhow::Result<()> {
+    match job.dispatch().delay(10.minutes()).unique().await {
+        Err(error @ Error::Timeout { .. }) => tracing::warn!(%error, "Redis is slow or away, so the reminder may be lost."),
+        dispatched => dispatched?,
+    }
+
+    Ok(())
+}
 ```
+
+A dispatch fails with `Error::Timeout` when Redis takes longer than `QUEUE_REDIS_TIMEOUT`, so a request that dispatches a job doesn't hang. **The job may still have been stored**, because only the answer is missing. Dispatching it again can run it twice, unless a rule for duplicates drops one.
+
+### The BullMQ job and queue
+
+`attempt.job()` is the BullMQ job of a run, and `Bullmq::queue` the BullMQ queue of a name. They are the way to what this crate doesn't cover, such as the time of the dispatch in `attempt.job().timestamp()`. `QUEUE_REDIS_TIMEOUT` doesn't limit what they do.
 
 ## Duplicates
 
@@ -88,14 +141,17 @@ Dispatches of one job with the same `deduplication_id` are duplicates. The job's
 
 `debounce_for` only replaces a job that is held back by its delay. A job that is due but waits for a free worker or the rate limit stays, and drops its duplicates.
 
+With a delay of zero, both `debounce_for` and `throttle_for` run one job at a time, and then once more with the latest duplicate. They still differ for a job that waits for its next run after an error or a release: `debounce_for` replaces it, and `throttle_for` keeps it and drops the duplicate.
+
 ## Where it differs from Laravel's queue
 
 - `attempt.release(delay)` doesn't use up a try. Only errors and panics do.
 - `exponential_backoff` doubles its delay, while Laravel's `backoff` takes a list.
+- A job whose stored data doesn't fit its type fails that try and is retried, because during an update the next try can run in a process that knows the new fields.
 - There is no `failed` hook. Check `attempt.is_last()` in `handle`. BullMQ can also fail a job itself, when its processes keep crashing, and then no code of the job runs.
 - `handle` resolves its services with `laravel::resolve`, because there is no attribute macro.
 - A job that loses its lock is stopped at its next await, because another process may own it. Every step has to be safe to repeat.
-- A long job can wait for `attempt.stopping()` at the points where it can resume, and release itself to the next process.
+- A long job can wait for `attempt.stopping()`, or ask `attempt.is_stopping()`, at the points where it can resume, and release itself to the next process.
 
 ## Tracing
 
@@ -114,7 +170,6 @@ The `metrics` feature counts and times the attempts of all jobs and reports the 
 
 ```shell
 cargo add laravel-bullmq --features metrics
-cargo add prometheus-client@0.26
 ```
 
 | Metric | Labels | Meaning |
@@ -143,9 +198,9 @@ The outcome is what the worker decided. When Redis then refuses the change, the 
 | `active` | Running |
 | `waiting-children` | A parent whose children aren't done |
 
-The server reads all registered queues from Redis when it starts, and again 15 seconds after each read ends, never during a scrape. An empty queue reports zeros. A queue has no values before its first successful read, after a read that fails or takes longer than 10 seconds, and once the process shuts down. A missing value means unknown, not empty.
+The server reads all registered queues from Redis when it starts, and again `QUEUE_BACKLOG_INTERVAL` after each read ends, never during a scrape. An empty queue reports zeros. A queue has no values before its first successful read, after a read that fails or takes longer than `QUEUE_REDIS_TIMEOUT`, and once the process shuts down. A missing value means unknown, not empty.
 
-A slow queue delays the next read of all of them, so a value can be up to 35 seconds old before it is replaced or removed.
+A slow queue delays the next read of all of them, so a value can be as old as `QUEUE_BACKLOG_INTERVAL` and twice `QUEUE_REDIS_TIMEOUT` before it is replaced or removed. That is 35 seconds with the defaults.
 
 The age counts from when a job was due, not from when it was dispatched:
 
@@ -166,15 +221,21 @@ When several applications report to one Prometheus, add the label that tells the
 
 ### Registration
 
-The crate opens no port and has no global registry. The application registers the metrics once, next to its own, in a registry of [`prometheus-client`](https://crates.io/crates/prometheus-client). It has to depend on the same 0.x version of that crate as this one:
+The crate opens no port and has no global registry. The application registers the metrics once, next to its own, in a registry of [`prometheus-client`](https://crates.io/crates/prometheus-client). `laravel_bullmq::prometheus_client` is the version that this crate uses:
 
 ```rust
-let mut registry = Registry::default();
-http.register(&mut registry);
-bullmq.register_metrics(&mut registry);
+use laravel_bullmq::Bullmq;
+use laravel_bullmq::prometheus_client::registry::Registry;
+
+fn registry(bullmq: &Bullmq) -> Registry {
+    let mut registry = Registry::default();
+    bullmq.register_metrics(&mut registry);
+
+    registry
+}
 ```
 
-[`examples/metrics.rs`](examples/metrics.rs) is an application with metrics of its own and an endpoint for Prometheus.
+[`examples/metrics.rs`](https://gitlab.kilic.dev/libraries/laravel-bullmq/-/blob/main/examples/metrics.rs) is an application with metrics of its own and an endpoint for Prometheus.
 
 ## Settings
 
@@ -185,11 +246,36 @@ bullmq.register_metrics(&mut registry);
 | `QUEUE_RETENTION_COMPLETED` | How long completed jobs are kept | `1h` |
 | `QUEUE_RETENTION_FAILED` | How long failed jobs are kept | `7d` |
 | `QUEUE_DRAIN_TIMEOUT` | How long running jobs get at shutdown. Keep it below Laravel's `SERVER_SHUTDOWN_TIMEOUT`, which is in seconds | `15s` |
+| `QUEUE_REDIS_TIMEOUT` | How long Redis may take for one dispatch, and for one queue or schedule at the start, in a check of the schedules and in a read of the backlog | `10s` |
+| `QUEUE_SCHEDULE_INTERVAL` | How long the server waits before it tries a failed start again, or looks for schedules that lost their next run | `15s` |
+| `QUEUE_BACKLOG_INTERVAL` | How long the server waits between two reads of the backlog | `15s` |
 
-Durations need a unit, such as `30s`, `24h` or `7d`. The application doesn't start with a bare number.
+Durations need a unit, such as `30s`, `24h` or `7d`. The application doesn't start with a bare number, or with a zero in one of the last three.
+
+## Upgrading from version 2
+
+Queues, stored jobs, schedules, metrics and environment variables stay the same, and jobs that already wait in Redis still run. The Rust API changed:
+
+| Version 2 | Version 3 |
+| --- | --- |
+| `BullmqConfig`, `BullmqServiceProvider`, `Queue` | `laravel_bullmq::Config`, `laravel_bullmq::ServiceProvider`, `QueueOptions`. Write the first two with the crate in front, because Laravel has a `Config` and a `ServiceProvider` too |
+| `BullmqServiceProvider(queues)` | `laravel_bullmq::ServiceProvider::new(queues)` |
+| `config.completed`, `config.failed`, `config.drain` | `config.retention_completed`, `config.retention_failed`, `config.drain_timeout` |
+| `.queue(Queue::Cards.into())` | `.queue(Queue::Cards)` |
+| `.schedule(id, job).every(1.hours())` | `.schedule(id, job, Repeat::every(1.hours()))` |
+| `.schedule(id, job).cron("0 0 * * *").timezone("Europe/Vienna")` | `.schedule(id, job, Repeat::cron("0 0 * * *".parse()?, Tz::Europe__Vienna))`, with `Tz::UTC` where no time zone was set |
+| `.global_concurrency(u64)`, `.concurrency(usize)`, `.rate_limit(u64, per)` | all three take a `u32` |
+| `attempt.stopping().now_or_never().is_some()` | `attempt.is_stopping()` |
+| `Bullmq::queue` with any `&str` | with a `&'static str` or an enum |
+| `job.dispatch().await` as the last line of `handle` | `Ok(job.dispatch().await?)` |
+
+- The function that registers the jobs can return a `laravel::Result<()>`, so that `?` works in it. It can also stay without a result.
+- `dispatch` and `Bullmq::queue` return a `laravel_bullmq::Error` in place of a `laravel::Error`. Match on its variants where you compared its text, because several texts changed. A job that passes such an error on stores the new text as its failure.
+- A dispatch gives up after `QUEUE_REDIS_TIMEOUT`. Before, it waited for good when Redis didn't answer.
+- A mistake in the registration stops the application when it starts. Before, the server ran without workers, or the registration panicked. `tries(0)` is such a mistake too, and no longer one try.
 
 ## Development
 
-Fetch dependencies with `task install`. Use `task format` to apply Clippy fixes and rustfmt, `task lint` to check both, and `task test` to run nextest. Use a disposable Redis or Valkey at `REDIS_URL`, by default `redis://127.0.0.1:6379`. `cargo nextest run --all-features` also tests tracing and metrics. Run `hk install` to format before commit and lint and test before push.
+Fetch dependencies with `task install`. Use `task format` to apply Clippy fixes and rustfmt, `task lint` to check both, and `task test` to run nextest. Use a disposable Redis or Valkey at `REDIS_URL`, by default `redis://127.0.0.1:6379`. `cargo nextest run --all-features` also tests tracing and metrics, and `cargo test --doc --all-features` the examples in this file. Run `hk install` to format before commit and lint and test before push.
 
 `task build` builds the library for debugging. `task release` builds an optimized library without publishing it. Use `task update` to update dependencies and `task clean` to remove build output. The shared `task run` needs an application binary. This crate only provides a library and an example server.

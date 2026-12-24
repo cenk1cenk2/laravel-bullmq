@@ -1,0 +1,212 @@
+use std::collections::HashMap;
+use std::panic::AssertUnwindSafe;
+use std::sync::Arc;
+use std::time::Duration;
+
+use bullmq::worker::WorkerEvent;
+use bullmq::{Worker, WorkerOptions};
+use futures::FutureExt;
+use laravel_core::context::Internals;
+use tokio::time::{Instant, sleep, timeout, timeout_at};
+
+#[cfg(feature = "metrics")]
+use crate::metrics;
+#[cfg(feature = "opentelemetry")]
+use crate::trace;
+use crate::{Attempt, Bullmq, Error, QueueOptions, manager, millis, now};
+
+impl Bullmq {
+    pub(crate) async fn worker(
+        &self,
+        name: &'static str,
+        limits: &QueueOptions,
+    ) -> Result<Worker, Error> {
+        let context = manager::context()?;
+        let (stopping, lock) = (self.stopping.clone(), limits.lock);
+        #[cfg(feature = "metrics")]
+        let metrics = self.metrics.clone();
+        let handlers: Arc<HashMap<_, _>> = Arc::new(
+            self.queues
+                .jobs
+                .iter()
+                .filter(|((queue, _), _)| *queue == name)
+                .map(|((_, job), handler)| (*job, handler.run))
+                .collect(),
+        );
+        let processor = move |job: bullmq::Job, _| {
+            let run = handlers.get(job.name()).copied();
+            // TODO: @cenk1cenk2 drop laravel-rust-core once laravel-rust can open a new context publicly
+            let context = context.of_application();
+            let attempt = Arc::new(Attempt::new(job.clone(), name, stopping.clone()));
+            #[cfg(feature = "metrics")]
+            let metrics = metrics.clone();
+
+            async move {
+                let Some(run) = run else {
+                    let job = job.name().to_owned();
+                    let error = Error::UnhandledJob { job };
+                    return Err(bullmq::Error::ProcessingError(error.to_string()));
+                };
+                let Ok(Ok(deadline)) = timeout(lock / 3, renew(&job, lock)).await else {
+                    tracing::error!(
+                        queue = name,
+                        job = job.name(),
+                        id = job.id(),
+                        "Left the job to the next worker, because its lock isn't confirmed."
+                    );
+                    return Err(bullmq::Error::Delayed);
+                };
+                if attempt.is_stopping() {
+                    return Err(release(&job, Duration::ZERO).await);
+                }
+                let work = async {
+                    #[cfg(feature = "metrics")]
+                    let started = Instant::now();
+                    let result = tokio::select! {
+                        result = AssertUnwindSafe(context.run_work(run(job.data().clone(), Arc::clone(&attempt)))).catch_unwind() => Some(result.unwrap_or_else(|_| Err(Error::Panicked.into()))),
+                        () = lost(&job, lock, deadline) => None,
+                    };
+                    #[cfg(any(feature = "metrics", feature = "opentelemetry"))]
+                    let outcome = Outcome::of(result.as_ref(), &attempt);
+                    #[cfg(feature = "metrics")]
+                    {
+                        let (queue, job_name) = (name, job.name().to_owned());
+                        metrics
+                            .duration
+                            .get_or_create(&metrics::JobLabels {
+                                queue,
+                                job_name: job_name.clone(),
+                            })
+                            .observe(started.elapsed().as_secs_f64());
+                        metrics
+                            .attempts
+                            .get_or_create(&metrics::AttemptLabels {
+                                queue,
+                                job_name,
+                                outcome,
+                            })
+                            .inc();
+                    }
+                    #[cfg(feature = "opentelemetry")]
+                    trace::end(outcome, result.as_ref());
+                    match (result, attempt.released()) {
+                        (None, _) => {
+                            tracing::error!(
+                                queue = name,
+                                job = job.name(),
+                                id = job.id(),
+                                "Stopped the job, because its lock is lost."
+                            );
+                            Err(bullmq::Error::Delayed)
+                        }
+                        (Some(Ok(())), None) => Ok(serde_json::Value::Null),
+                        (Some(Ok(())), Some(wait)) => Err(release(&job, wait).await),
+                        (Some(Err(error)), _) => {
+                            let error = format!("{error:#}");
+                            tracing::error!(queue = name, job = job.name(), id = job.id(), attempt = attempt.number(), last = attempt.is_last(), %error, "The job failed.");
+                            Err(bullmq::Error::ProcessingError(error))
+                        }
+                    }
+                };
+                #[cfg(feature = "opentelemetry")]
+                let work = trace::traced(trace::span(name, &job, &attempt), work);
+
+                work.await
+            }
+        };
+        let options = WorkerOptions {
+            connection: self.connection(),
+            prefix: self.config.prefix.clone(),
+            concurrency: usize::try_from(limits.concurrency).unwrap_or(usize::MAX),
+            lock_duration: millis(lock),
+            stalled_interval: millis(lock),
+            skip_lock_renewal: true,
+            autorun: false,
+            remove_on_complete: Some(manager::keep(*self.config.retention_completed)),
+            remove_on_fail: Some(manager::keep(*self.config.retention_failed)),
+            ..Default::default()
+        };
+
+        Ok(Worker::with_options(name, processor, options).await?)
+    }
+}
+
+/// What the worker decided at the end of an attempt. Redis may still refuse it.
+#[cfg(any(feature = "metrics", feature = "opentelemetry"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, strum::IntoStaticStr, strum::VariantArray)]
+#[strum(serialize_all = "kebab-case")]
+pub(crate) enum Outcome {
+    Completed,
+    /// Put back without using up a try.
+    Released,
+    /// Failed with tries left.
+    Retried,
+    /// Failed for good.
+    Failed,
+    /// Stopped, because another worker may own the job.
+    Lost,
+}
+
+#[cfg(any(feature = "metrics", feature = "opentelemetry"))]
+impl Outcome {
+    fn of(result: Option<&laravel::Result<()>>, attempt: &Attempt) -> Self {
+        match result {
+            None => Self::Lost,
+            Some(Ok(())) if attempt.released().is_some() => Self::Released,
+            Some(Ok(())) => Self::Completed,
+            Some(Err(_)) if attempt.is_last() => Self::Failed,
+            Some(Err(_)) => Self::Retried,
+        }
+    }
+}
+
+/// Puts the job back without using up a try. The stalled check recovers a job whose move failed.
+async fn release(job: &bullmq::Job, wait: Duration) -> bullmq::Error {
+    if let Err(error) = job.move_to_delayed(millis(now() + wait)).await {
+        tracing::error!(queue = job.queue_name(), job = job.name(), id = job.id(), %error, "Failed to release the job.");
+    }
+
+    bullmq::Error::Delayed
+}
+
+/// Renews the lock, and returns when the job has to stop unless it's renewed again.
+async fn renew(job: &bullmq::Job, lock: Duration) -> bullmq::Result<Instant> {
+    let started = Instant::now();
+    job.extend_lock(job.token().unwrap_or_default(), millis(lock))
+        .await?;
+
+    Ok(started + lock - lock / 10)
+}
+
+/// Keeps the lock, and resolves before another worker may own the job.
+async fn lost(job: &bullmq::Job, lock: Duration, mut deadline: Instant) {
+    while timeout_at(deadline, sleep(lock / 3)).await.is_ok() {
+        match timeout_at(deadline, renew(job, lock)).await {
+            Ok(Ok(renewed)) => deadline = renewed,
+            Err(_) | Ok(Err(bullmq::Error::JobLocked(_))) => return,
+            Ok(Err(error)) => {
+                tracing::warn!(queue = job.queue_name(), job = job.name(), id = job.id(), %error, "Failed to renew the lock of the job.");
+            }
+        }
+    }
+}
+
+pub(crate) async fn report(queue: &'static str, worker: Arc<Worker>) {
+    while let Some(event) = worker.next_event().await {
+        match event {
+            WorkerEvent::Error(error) => {
+                tracing::error!(queue, %error, "The worker reported an error.");
+            }
+            WorkerEvent::Closed => break,
+            WorkerEvent::Completed { .. }
+            | WorkerEvent::Failed { .. }
+            | WorkerEvent::Drained
+            | WorkerEvent::Ready
+            | WorkerEvent::Stalled { .. }
+            | WorkerEvent::Active { .. }
+            | WorkerEvent::Progress { .. }
+            | WorkerEvent::Paused
+            | WorkerEvent::Resumed => {}
+        }
+    }
+}

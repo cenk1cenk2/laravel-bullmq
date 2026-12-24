@@ -3,10 +3,9 @@
 use std::time::Instant;
 
 use laravel::axum::http::header::CONTENT_TYPE;
-use laravel::config::Config;
 use laravel::http::{Next, Request, Response, middleware};
 use laravel::prelude::*;
-use laravel_bullmq::{Attempt, Bullmq, BullmqServiceProvider, Job, Queues};
+use laravel_bullmq::{Attempt, Bullmq, Job};
 use prometheus_client::encoding::{EncodeLabelSet, prometheus_text};
 use prometheus_client::metrics::counter::Counter;
 use prometheus_client::metrics::family::Family;
@@ -109,22 +108,26 @@ async fn scrape(metrics: Inject<Metrics>) -> laravel::Result<Response> {
 }
 
 #[derive(Serialize, Deserialize)]
-struct Greet {
+struct GreetJob {
     name: String,
 }
 
-impl Job for Greet {
+impl Job for GreetJob {
     const NAME: &'static str = "greet";
 
+    #[expect(
+        clippy::unused_async_trait_impl,
+        reason = "this job has nothing to await"
+    )]
     async fn handle(self, _: &Attempt) -> laravel::Result<()> {
-        println!("hello {}", self.name);
+        tracing::info!(name = self.name, "Greeted.");
 
         Ok(())
     }
 }
 
 async fn greet(Params(name): Params<String>) -> laravel::Result<&'static str> {
-    Greet { name }.dispatch().await?;
+    GreetJob { name }.dispatch().await?;
 
     Ok("queued")
 }
@@ -132,8 +135,8 @@ async fn greet(Params(name): Params<String>) -> laravel::Result<&'static str> {
 fn main() -> std::process::ExitCode {
     laravel::Application::configure()
         .with_providers(|providers| {
-            providers.add(BullmqServiceProvider(|queues: &mut Queues, _: &Config| {
-                queues.job::<Greet>();
+            providers.add(laravel_bullmq::ServiceProvider::new(|queues, _| {
+                queues.job::<GreetJob>();
             }));
         })
         .with_services(|app| {

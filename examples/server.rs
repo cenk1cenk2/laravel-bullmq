@@ -1,19 +1,28 @@
+//! Queues jobs over HTTP and runs them in the same process.
+
 use laravel::config::Config;
 use laravel::prelude::*;
-use laravel_bullmq::{Attempt, Bullmq, BullmqServiceProvider, Job, JobOptions, Queues};
+use laravel_bullmq::chrono_tz::Tz;
+use laravel_bullmq::{Attempt, Bullmq, Job, JobOptions, Queues, Repeat};
 use serde::{Deserialize, Serialize};
 
+#[derive(strum::IntoStaticStr)]
+#[strum(serialize_all = "kebab-case")]
+enum Queue {
+    Cards,
+}
+
 #[derive(Serialize, Deserialize)]
-struct RenderCard {
+struct RenderCardJob {
     key: String,
 }
 
-impl Job for RenderCard {
+impl Job for RenderCardJob {
     const NAME: &'static str = "render-card";
 
     fn options() -> JobOptions {
         JobOptions::new()
-            .queue("cards")
+            .queue(Queue::Cards)
             .tries(5)
             .exponential_backoff(1.seconds())
             .debounce_for(2.seconds())
@@ -23,23 +32,31 @@ impl Job for RenderCard {
         self.key.clone()
     }
 
+    #[expect(
+        clippy::unused_async_trait_impl,
+        reason = "this job has nothing to await"
+    )]
     async fn handle(self, attempt: &Attempt) -> laravel::Result<()> {
-        println!("render {} try {}", self.key, attempt.number());
+        tracing::info!(
+            key = self.key,
+            attempt = attempt.number(),
+            "Rendered the card."
+        );
 
         Ok(())
     }
 }
 
 #[derive(Serialize, Deserialize)]
-struct FollowRun {
+struct FollowRunJob {
     id: String,
 }
 
-impl Job for FollowRun {
+impl Job for FollowRunJob {
     const NAME: &'static str = "follow-run";
 
     async fn handle(self, attempt: &Attempt) -> laravel::Result<()> {
-        println!("follow {} try {}", self.id, attempt.number());
+        tracing::info!(id = self.id, attempt = attempt.number(), "Follows the run.");
         tokio::select! {
             () = attempt.stopping() => attempt.release(0.seconds()),
             () = laravel::task::sleep(1.minutes()) => {}
@@ -49,31 +66,31 @@ impl Job for FollowRun {
     }
 }
 
-fn queues(queues: &mut Queues, _: &Config) {
-    queues.job::<RenderCard>().job::<FollowRun>();
+fn queues(queues: &mut Queues, _: &Config) -> laravel::Result<()> {
+    queues.job::<RenderCardJob>().job::<FollowRunJob>();
     queues
-        .queue("cards")
+        .queue(Queue::Cards)
         .concurrency(5)
         .rate_limit(10, 1.seconds());
-    queues
-        .schedule(
-            "board",
-            RenderCard {
-                key: "board".to_owned(),
-            },
-        )
-        .cron("0 0 * * *")
-        .timezone("Europe/Vienna");
+    queues.schedule(
+        "board",
+        RenderCardJob {
+            key: "board".to_owned(),
+        },
+        Repeat::cron("0 0 * * *".parse()?, Tz::Europe__Vienna),
+    );
+
+    Ok(())
 }
 
 async fn render(Params(key): Params<String>) -> laravel::Result<&'static str> {
-    RenderCard { key }.dispatch().await?;
+    RenderCardJob { key }.dispatch().await?;
 
     Ok("queued")
 }
 
 async fn follow(Params(id): Params<String>) -> laravel::Result<&'static str> {
-    FollowRun { id }.dispatch().await?;
+    FollowRunJob { id }.dispatch().await?;
 
     Ok("queued")
 }
@@ -89,7 +106,7 @@ async fn ready(bullmq: Inject<Bullmq>) -> laravel::Result<&'static str> {
 fn main() -> std::process::ExitCode {
     laravel::Application::configure()
         .with_providers(|providers| {
-            providers.add(BullmqServiceProvider(queues));
+            providers.add(laravel_bullmq::ServiceProvider::new(queues));
         })
         .with_routing(|routing, _| {
             routing.api(|route| {

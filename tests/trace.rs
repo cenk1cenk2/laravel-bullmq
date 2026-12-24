@@ -1,11 +1,13 @@
-use std::io::{BufRead, BufReader, Read, Write};
-use std::net::TcpListener;
+//! What the `opentelemetry` feature exports.
+
 use std::sync::{LazyLock, Mutex};
 use std::time::Duration;
 
 use laravel::Application;
+use laravel::axum::body::Bytes;
+use laravel::axum::{self, Router};
 use laravel::config::Env;
-use laravel_bullmq::{Attempt, Bullmq, BullmqServiceProvider, Job, JobOptions, Queues};
+use laravel_bullmq::{Attempt, Bullmq, Job, JobOptions};
 use opentelemetry_proto::tonic::collector::trace::v1::ExportTraceServiceRequest;
 use opentelemetry_proto::tonic::common::v1::any_value::Value as Attribute;
 use opentelemetry_proto::tonic::trace::v1::Span;
@@ -16,37 +18,27 @@ use tracing::Instrument;
 
 /// The spans that Laravel exported to the collector.
 static SPANS: LazyLock<Mutex<Vec<Span>>> = LazyLock::new(|| {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
+    // The collector outlives the runtime of the test.
     std::thread::spawn(move || {
-        for stream in listener.incoming() {
-            let mut reader = BufReader::new(stream.unwrap());
-            let mut headers = String::new();
-            while !headers.ends_with("\r\n\r\n") && reader.read_line(&mut headers).unwrap() > 0 {}
-            let length = headers
-                .lines()
-                .find_map(|line| {
-                    line.to_ascii_lowercase()
-                        .strip_prefix("content-length: ")?
-                        .parse()
-                        .ok()
-                })
-                .unwrap_or(0);
-            let mut body = vec![0; length];
-            reader.read_exact(&mut body).unwrap();
-            reader
-                .get_mut()
-                .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n")
-                .unwrap();
-            let export = ExportTraceServiceRequest::decode(body.as_slice()).unwrap();
-            SPANS.lock().unwrap().extend(
-                export
-                    .resource_spans
-                    .into_iter()
-                    .flat_map(|resource| resource.scope_spans)
-                    .flat_map(|scope| scope.spans),
-            );
-        }
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        runtime.block_on(async {
+            let collect = async |body: Bytes| {
+                let export = ExportTraceServiceRequest::decode(body).unwrap();
+                SPANS.lock().unwrap().extend(
+                    export
+                        .resource_spans
+                        .into_iter()
+                        .flat_map(|resource| resource.scope_spans)
+                        .flat_map(|scope| scope.spans),
+                );
+            };
+            let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+            let router = Router::new().fallback(collect);
+            axum::serve(listener, router).await.unwrap();
+        });
     });
     // The exporter's client can't be built inside a Tokio runtime.
     std::thread::spawn(move || {
@@ -104,6 +96,10 @@ impl Job for Flaky {
     fn options() -> JobOptions {
         JobOptions::new().queue("retries").tries(2)
     }
+    #[expect(
+        clippy::unused_async_trait_impl,
+        reason = "this job has nothing to await"
+    )]
     async fn handle(self, attempt: &Attempt) -> laravel::Result<()> {
         tracing::info_span!(target: "app", "work", otel.name = "inside the job").in_scope(|| {});
         if !attempt.is_last() {
@@ -123,7 +119,7 @@ async fn every_attempt_is_a_span_in_a_trace_of_its_own() {
             ("QUEUE_PREFIX", format!("trace-{}", std::process::id())),
         ]))
         .with_providers(|providers| {
-            providers.add(BullmqServiceProvider(|queues: &mut Queues, _: &_| {
+            providers.add(laravel_bullmq::ServiceProvider::new(|queues, _| {
                 queues.job::<Flaky>();
             }));
         })
@@ -141,7 +137,7 @@ async fn every_attempt_is_a_span_in_a_trace_of_its_own() {
     assert_ne!(attempts[0].trace_id, attempts[1].trace_id);
     for (number, attempt) in attempts.iter().enumerate() {
         assert_ne!(attempt.trace_id, request.trace_id);
-        assert!(attempt.parent_span_id.is_empty());
+        assert_eq!(attempt.parent_span_id, [] as [u8; 0]);
         assert_eq!(attempt.kind, 5, "a consumer");
         for (key, value) in [
             ("job", "flaky"),
