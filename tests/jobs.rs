@@ -630,10 +630,13 @@ async fn proxy(fault: Fault) -> String {
                             server.write_all(&request[..size]).await.unwrap();
                         }
                         Ok(size @ 1..) = server.read(&mut answer) => {
-                            if let Fault::HoldNext { fetched, resume } = &fault
-                                && String::from_utf8_lossy(&answer[..size]).contains("\"test\":\"sigterm-next\"") {
-                                fetched.notify_one();
-                                resume.notified().await;
+                            if let Fault::HoldNext { fetched, resume } = &fault {
+                                let answer = String::from_utf8_lossy(&answer[..size]);
+                                // The metrics read the job too, but only a worker's fetch starts it.
+                                if answer.contains("\"test\":\"sigterm-next\"") && answer.contains("processedOn") {
+                                    fetched.notify_one();
+                                    resume.notified().await;
+                                }
                             }
                             if client.write_all(&answer[..size]).await.is_err() {
                                 return;

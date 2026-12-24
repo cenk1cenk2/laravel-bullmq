@@ -88,7 +88,7 @@ impl EncodeLabelValue for State {
 pub(crate) struct Metrics {
     /// Unfinished jobs of each queue, by state.
     jobs: Family<StateLabels, Gauge<u64, AtomicU64>>,
-    /// How long the oldest job that is ready to run has waited, or zero without one.
+    /// About how long the oldest job that is ready to run has waited, or zero when none is found.
     oldest: Family<QueueLabels, Gauge<f64, AtomicU64>>,
     /// Attempts that ended, by outcome.
     pub(crate) attempts: Family<AttemptLabels, Counter>,
@@ -133,17 +133,15 @@ impl Metrics {
         name: &'static str,
         queue: &bullmq::Queue,
     ) -> laravel::Result<()> {
-        let (counts, waiting, prioritized, delayed) = tokio::try_join!(
+        // The next job isn't always the oldest: a stalled job returns to the front, a higher priority goes first, and a delayed job that ran before doesn't tell when it is due.
+        let (counts, ready, delayed) = tokio::try_join!(
             queue.get_job_counts(),
-            queue.get_waiting(0, 0),
-            queue.get_prioritized(0, 0),
-            // The first ones can be jobs that ran before, which don't tell when they are due.
+            queue.get_jobs(&["waiting", "prioritized"], 0, 9, true),
             queue.get_delayed(0, 9),
         )?;
         // BullMQ doesn't keep when it put a job back, so one that ran before counts from its last start.
-        let ready = waiting
+        let ready = ready
             .iter()
-            .chain(&prioritized)
             .map(|job| job.processed_on().unwrap_or_else(|| due(job)));
         let overdue = delayed
             .iter()
@@ -186,7 +184,7 @@ impl Metrics {
         );
         registry.register(
             "laravel_bullmq_oldest_waiting_job_age_seconds",
-            "How long the oldest job that is ready to run has waited",
+            "Approximately how long the oldest job that is ready to run has waited",
             self.oldest.clone(),
         );
         registry.register(
@@ -210,6 +208,7 @@ fn due(job: &bullmq::Job) -> u64 {
 
 #[cfg(test)]
 mod tests {
+    use bullmq::{FlowJob, FlowProducer};
     use laravel::Application;
     use laravel::config::Env;
     use laravel::time::ToSpan;
@@ -246,28 +245,34 @@ mod tests {
             .create()
     }
 
-    /// The jobs by state, in the order of `State::ALL`, and the age of the oldest one.
-    fn backlog(bullmq: &Bullmq, queue: &'static str) -> Option<([u64; 4], f64)> {
+    /// The jobs by state, in the order of `State::ALL`, and the age. A missing series is `None`.
+    fn backlog(bullmq: &Bullmq, queue: &'static str) -> ([Option<u64>; 4], Option<f64>) {
         let metrics = &bullmq.metrics;
-        let oldest = metrics.oldest.get(&QueueLabels { queue })?.get();
+        let jobs = State::ALL.map(|state| {
+            let jobs = metrics.jobs.get(&StateLabels { queue, state });
+            jobs.map(|jobs| jobs.get())
+        });
+        let oldest = metrics.oldest.get(&QueueLabels { queue });
 
-        Some((
-            State::ALL.map(|state| {
-                metrics
-                    .jobs
-                    .get(&StateLabels { queue, state })
-                    .unwrap()
-                    .get()
-            }),
-            oldest,
-        ))
+        (jobs, oldest.map(|oldest| oldest.get()))
     }
 
     #[tokio::test]
     async fn the_backlog_counts_from_when_each_job_became_ready() {
         let prefix = format!("backlog-{}", std::process::id());
         let app = application(&redis(), &prefix, |queues| {
-            for queue in ["empty", "waiting", "prioritized", "delayed", "overdue"] {
+            for queue in [
+                "empty",
+                "waiting",
+                "prioritized",
+                "delayed",
+                "overdue",
+                "requeued",
+                "active",
+                "parent",
+                "child",
+                "paused",
+            ] {
                 queues.queue(queue);
             }
             queues
@@ -289,26 +294,52 @@ mod tests {
         let started = Instant::now();
         add("waiting", Duration::ZERO).await;
         let prioritized = queue("prioritized").await;
-        prioritized.add("job", json!({})).priority(1).await.unwrap();
+        prioritized.add("job", json!({})).priority(2).await.unwrap();
         add("delayed", Duration::from_hours(1)).await;
         add("overdue", Duration::from_millis(500)).await;
+        add("requeued", Duration::ZERO).await;
+        add("requeued", Duration::ZERO).await;
+        add("active", Duration::ZERO).await;
+        add("paused", Duration::ZERO).await;
+        queue("paused").await.pause().await.unwrap();
+        let connection = queue("parent").await.connection().clone();
+        let flows = FlowProducer::with_connection(connection, Some(prefix.clone())).unwrap();
+        let child = FlowJob::new("job", "child", json!({})).unwrap();
+        let parent = FlowJob::new("job", "parent", json!({})).unwrap();
+        flows.add(parent.add_child(child)).await.unwrap();
         let schedule = &bullmq.queues.schedules[0];
         schedule.ensure(&queue("fates").await).await.unwrap();
         sleep(Duration::from_millis(1500)).await;
-        add("waiting", Duration::ZERO).await;
+        for _ in 0..10 {
+            add("waiting", Duration::ZERO).await;
+        }
+        prioritized.add("job", json!({})).priority(1).await.unwrap();
+        let take = async |name| {
+            let worker = app.scope(async || bullmq.worker(name, &crate::Queue::default()).await);
+            let worker = worker.await.unwrap();
+            worker.get_next_job("token").await.unwrap().unwrap()
+        };
+        take("active").await;
+        take("requeued").await.move_to_wait(None).await.unwrap();
         app.tick("bullmq-metrics").await.unwrap();
 
         let limit = started.elapsed().as_secs_f64();
         for (name, jobs, ages) in [
             ("empty", [0, 0, 0, 0], 0.0..=0.0),
-            ("waiting", [2, 0, 0, 0], 1.5..=limit),
-            ("prioritized", [1, 0, 0, 0], 1.5..=limit),
+            ("waiting", [11, 0, 0, 0], 1.5..=limit),
+            ("prioritized", [2, 0, 0, 0], 1.5..=limit),
             ("delayed", [0, 1, 0, 0], 0.0..=0.0),
             ("overdue", [0, 1, 0, 0], 0.9..=limit - 0.5),
             ("fates", [0, 1, 0, 0], 0.9..=limit - 0.5),
+            ("requeued", [2, 0, 0, 0], 1.5..=limit),
+            ("active", [0, 0, 1, 0], 0.0..=0.0),
+            ("parent", [0, 0, 0, 1], 0.0..=0.0),
+            ("child", [1, 0, 0, 0], 1.5..=limit),
+            ("paused", [1, 0, 0, 0], 1.5..=limit),
         ] {
-            let (counted, age) = backlog(&bullmq, name).unwrap();
-            assert_eq!(counted, jobs, "{name}");
+            let (counted, age) = backlog(&bullmq, name);
+            assert_eq!(counted, jobs.map(Some), "{name}");
+            let age = age.unwrap();
             assert!(ages.contains(&age), "{name}: {age} isn't in {ages:?}");
         }
         let mut registry = Registry::default();
@@ -316,7 +347,7 @@ mod tests {
         let mut text = String::new();
         prometheus_text::encode(&mut text, &registry).unwrap();
         for sample in [
-            "laravel_bullmq_queue_jobs{queue=\"waiting\",state=\"waiting\"} 2",
+            "laravel_bullmq_queue_jobs{queue=\"waiting\",state=\"waiting\"} 11",
             "laravel_bullmq_queue_jobs{queue=\"empty\",state=\"waiting-children\"} 0",
             "laravel_bullmq_oldest_waiting_job_age_seconds{queue=\"empty\"} 0.0",
         ] {
@@ -353,14 +384,15 @@ mod tests {
         .unwrap();
         workers.stop().await;
         app.tick("bullmq-metrics").await.unwrap();
-        assert_eq!(backlog(&bullmq, "fates"), Some(([0, 1, 0, 0], 0.0)));
+        let released = ([0, 1, 0, 0].map(Some), Some(0.0));
+        assert_eq!(backlog(&bullmq, "fates"), released);
 
         queue.promote_jobs(1).await.unwrap();
         sleep(Duration::from_millis(100)).await;
         app.tick("bullmq-metrics").await.unwrap();
-        let (jobs, age) = backlog(&bullmq, "fates").unwrap();
-        assert_eq!(jobs, [1, 0, 0, 0]);
-        let limit = started.elapsed().as_secs_f64();
+        let (jobs, age) = backlog(&bullmq, "fates");
+        assert_eq!(jobs, [1, 0, 0, 0].map(Some));
+        let (age, limit) = (age.unwrap(), started.elapsed().as_secs_f64());
         assert!((0.1..=limit).contains(&age), "{age} isn't below {limit}");
     }
 
@@ -397,34 +429,37 @@ mod tests {
             queues.queue("cards");
         });
         let bullmq = app.resolve::<Bullmq>().await;
-        let empty = Some(([0; 4], 0.0));
+        let (empty, unknown) = (([Some(0); 4], Some(0.0)), ([None; 4], None));
+        let limit = Duration::from_secs(12);
         let measured = async || {
-            timeout(Duration::from_secs(12), async {
+            timeout(limit, async {
                 while app.tick("bullmq-metrics").await.is_err() {}
             })
             .await
             .unwrap();
         };
+        let fails = async || {
+            let measured = timeout(limit, app.tick("bullmq-metrics")).await;
+            assert!(measured.unwrap().is_err());
+        };
 
-        assert!(app.tick("bullmq-metrics").await.is_err());
-        assert_eq!(backlog(&bullmq, "cards"), None);
+        fails().await;
+        assert_eq!(backlog(&bullmq, "cards"), unknown);
         hang.send_replace(false);
         measured().await;
         assert_eq!(backlog(&bullmq, "cards"), empty);
 
         hang.send_replace(true);
-        let began = Instant::now();
-        assert!(app.tick("bullmq-metrics").await.is_err());
-        assert!(began.elapsed() < Duration::from_secs(12));
-        assert_eq!(backlog(&bullmq, "cards"), None);
+        fails().await;
+        assert_eq!(backlog(&bullmq, "cards"), unknown);
         hang.send_replace(false);
         measured().await;
         assert_eq!(backlog(&bullmq, "cards"), empty);
 
         bullmq.stop().await;
-        assert_eq!(backlog(&bullmq, "cards"), None);
+        assert_eq!(backlog(&bullmq, "cards"), unknown);
         app.tick("bullmq-metrics").await.unwrap();
-        assert_eq!(backlog(&bullmq, "cards"), None);
+        assert_eq!(backlog(&bullmq, "cards"), unknown);
     }
 
     /// Ends its attempts in every way there is.
