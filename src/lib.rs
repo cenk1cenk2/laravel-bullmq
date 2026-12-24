@@ -76,7 +76,7 @@ impl<F: Fn(&mut Queues, &Config) + Clone + Send + Sync + 'static> ServiceProvide
         });
         app.ticks()
             .every(Duration::from_secs(15), async |bullmq: Inject<Bullmq>| {
-                stop_at_shutdown(&bullmq)?;
+                stop_at_shutdown(&bullmq).await?;
                 bullmq.start().await
             })
             .name("bullmq")
@@ -85,6 +85,7 @@ impl<F: Fn(&mut Queues, &Config) + Clone + Send + Sync + 'static> ServiceProvide
         #[cfg(feature = "metrics")]
         app.ticks()
             .every(Duration::from_secs(15), async |bullmq: Inject<Bullmq>| {
+                stop_at_shutdown(&bullmq).await?;
                 bullmq.measure().await
             })
             .name("bullmq-metrics")
@@ -93,18 +94,19 @@ impl<F: Fn(&mut Queues, &Config) + Clone + Send + Sync + 'static> ServiceProvide
     }
 }
 
-fn stop_at_shutdown(bullmq: &Inject<Bullmq>) -> laravel::Result<()> {
-    if bullmq.stops.load(Ordering::Acquire) {
-        return Ok(());
-    }
-    let (context, workers) = (current()?, bullmq.clone());
-    task::background(async move {
-        context.shutdown().await;
-        workers.stop().await;
+async fn stop_at_shutdown(bullmq: &Inject<Bullmq>) -> laravel::Result<()> {
+    bullmq
+        .stops
+        .get_or_try_init(async || {
+            let (context, workers) = (current()?, bullmq.clone());
+            task::background(async move {
+                context.shutdown().await;
+                workers.stop().await;
 
-        Ok(())
-    })?;
-    bullmq.stops.store(true, Ordering::Release);
+                Ok(())
+            })
+        })
+        .await?;
 
     Ok(())
 }
@@ -125,7 +127,7 @@ pub struct Bullmq {
     open: HashMap<&'static str, OnceCell<bullmq::Queue>>,
     running: Mutex<Running>,
     ready: AtomicBool,
-    stops: AtomicBool,
+    stops: OnceCell<()>,
     stopping: CancellationToken,
     #[cfg(feature = "metrics")]
     metrics: metrics::Metrics,
@@ -147,7 +149,7 @@ impl Bullmq {
             open,
             running: Mutex::default(),
             ready: AtomicBool::new(false),
-            stops: AtomicBool::new(false),
+            stops: OnceCell::new(),
             stopping: CancellationToken::new(),
         }
     }
