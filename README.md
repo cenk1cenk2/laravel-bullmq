@@ -122,7 +122,7 @@ cargo add prometheus-client@0.26
 | `laravel_bullmq_job_attempts_total` | `queue`, `job_name`, `outcome` | Attempts that ended |
 | `laravel_bullmq_job_attempt_duration_seconds` | `queue`, `job_name` | How long they ran, with buckets from 5 milliseconds to 1 hour |
 | `laravel_bullmq_queue_jobs` | `queue`, `state` | Unfinished jobs in the queue |
-| `laravel_bullmq_oldest_waiting_job_age_seconds` | `queue` | How long the oldest job that is ready to run has waited, or 0 when none is |
+| `laravel_bullmq_oldest_waiting_job_age_seconds` | `queue` | About how long the oldest job that is ready to run has waited, or 0 when none is found |
 
 | Outcome | Meaning |
 | --- | --- |
@@ -143,13 +143,15 @@ The outcome is what the worker decided. When Redis then refuses the change, the 
 | `active` | Running |
 | `waiting-children` | A parent whose children aren't done |
 
-The server reads every registered queue from Redis when it starts and then every 15 seconds, never during a scrape. An empty queue reports zeros. When Redis doesn't answer within 10 seconds, the queue has no values until the next successful read, and a process that shuts down has none either. A missing value means unknown, not empty.
+The server reads all registered queues from Redis when it starts, and again 15 seconds after each read ends, never during a scrape. An empty queue reports zeros. A queue has no values before its first successful read, after a read that fails or takes longer than 10 seconds, and once the process shuts down. A missing value means unknown, not empty.
+
+A slow queue delays the next read of all of them, so a value can be up to 35 seconds old before it is replaced or removed.
 
 The age counts from when a job was due, not from when it was dispatched:
 
 - A delayed or scheduled job counts once its delay is over, even while it is still `delayed`.
 - BullMQ doesn't keep when a released or retried job became ready again. While it is `waiting`, it counts from the start of its last attempt, so its age includes that run and the delay after it. While it is `delayed`, it doesn't count.
-- Of the jobs with a priority, only the one that runs next counts. Of the delayed ones, only the first 10 are looked at.
+- Only the first 10 waiting jobs, the first 10 with a priority and the first 10 delayed ones are looked at. In a longer queue, an older job behind them is missed, such as one with a low priority. When the first 10 delayed jobs all ran before, a due job behind them is missed too.
 
 The queue is shared, so every process reports the same backlog. Take the maximum over the processes, because a sum counts each job once per process:
 
@@ -158,11 +160,7 @@ max by (queue, state) (laravel_bullmq_queue_jobs)
 max by (queue) (laravel_bullmq_oldest_waiting_job_age_seconds)
 ```
 
-To add up states or queues, take the maximum first:
-
-```promql
-sum by (queue) (max by (queue, state) (laravel_bullmq_queue_jobs{state=~"waiting|delayed"}))
-```
+Show the states side by side and don't add them up. The processes read at different times, so a job that moved in between can be in two states at once.
 
 When several applications report to one Prometheus, add the label that tells them apart, such as `namespace`, to each `by`. Two applications can have a queue with the same name.
 
