@@ -1,10 +1,15 @@
+use std::sync::atomic::AtomicU64;
+use std::time::Duration;
+
+use bullmq::types::JobCounts;
 use prometheus_client::encoding::{EncodeLabelSet, EncodeLabelValue, LabelValueEncoder};
 use prometheus_client::metrics::counter::Counter;
 use prometheus_client::metrics::family::Family;
+use prometheus_client::metrics::gauge::Gauge;
 use prometheus_client::metrics::histogram::Histogram;
 use prometheus_client::registry::Registry;
 
-use crate::{Outcome, Queues};
+use crate::{Outcome, Queues, millis, now};
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, EncodeLabelSet)]
 pub(crate) struct JobLabels {
@@ -25,9 +30,66 @@ impl EncodeLabelValue for Outcome {
     }
 }
 
-/// The metrics of the jobs of all queues.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, EncodeLabelSet)]
+pub(crate) struct QueueLabels {
+    queue: &'static str,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash, EncodeLabelSet)]
+pub(crate) struct StateLabels {
+    queue: &'static str,
+    state: State,
+}
+
+/// Where a job is before it finishes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum State {
+    /// Ready for a worker, also with a priority or on a paused queue.
+    Waiting,
+    /// Held back by a delay. A job that is due stays here until a worker looks for its next job.
+    Delayed,
+    Active,
+    /// A parent whose children aren't done.
+    WaitingChildren,
+}
+
+impl State {
+    const ALL: [Self; 4] = [
+        Self::Waiting,
+        Self::Delayed,
+        Self::Active,
+        Self::WaitingChildren,
+    ];
+
+    fn count(self, counts: &JobCounts) -> u64 {
+        match self {
+            Self::Waiting => counts.waiting + counts.prioritized + counts.paused,
+            Self::Delayed => counts.delayed,
+            Self::Active => counts.active,
+            Self::WaitingChildren => counts.waiting_children,
+        }
+    }
+}
+
+impl EncodeLabelValue for State {
+    fn encode(&self, encoder: &mut LabelValueEncoder) -> std::fmt::Result {
+        match self {
+            Self::Waiting => "waiting",
+            Self::Delayed => "delayed",
+            Self::Active => "active",
+            Self::WaitingChildren => "waiting-children",
+        }
+        .encode(encoder)
+    }
+}
+
+/// The metrics of all queues and their jobs.
 #[derive(Clone)]
 pub(crate) struct Metrics {
+    /// Unfinished jobs of each queue, by state.
+    jobs: Family<StateLabels, Gauge<u64, AtomicU64>>,
+    /// How long the oldest job that is ready to run has waited, or zero without one.
+    oldest: Family<QueueLabels, Gauge<f64, AtomicU64>>,
     /// Attempts that ended, by outcome.
     pub(crate) attempts: Family<AttemptLabels, Counter>,
     /// How long the attempts ran.
@@ -38,6 +100,8 @@ impl Metrics {
     /// Every registered job starts at zero, so a rate sees the first attempt.
     pub(crate) fn new(queues: &Queues) -> Self {
         let metrics = Self {
+            jobs: Family::default(),
+            oldest: Family::default(),
             attempts: Family::default(),
             duration: Family::new_with_constructor(|| {
                 Histogram::new([
@@ -63,7 +127,68 @@ impl Metrics {
         metrics
     }
 
+    /// Reads the backlog of a queue from Redis.
+    pub(crate) async fn measure(
+        &self,
+        name: &'static str,
+        queue: &bullmq::Queue,
+    ) -> laravel::Result<()> {
+        let (counts, waiting, prioritized, delayed) = tokio::try_join!(
+            queue.get_job_counts(),
+            queue.get_waiting(0, 0),
+            queue.get_prioritized(0, 0),
+            // The first ones can be jobs that ran before, which don't tell when they are due.
+            queue.get_delayed(0, 9),
+        )?;
+        // BullMQ doesn't keep when it put a job back, so one that ran before counts from its last start.
+        let ready = waiting
+            .iter()
+            .chain(&prioritized)
+            .map(|job| job.processed_on().unwrap_or_else(|| due(job)));
+        let overdue = delayed
+            .iter()
+            .filter(|job| job.processed_on().is_none())
+            .map(due);
+        let age = ready
+            .chain(overdue)
+            .min()
+            .map_or(0, |since| millis(now()).saturating_sub(since));
+
+        for state in State::ALL {
+            self.jobs
+                .get_or_create(&StateLabels { queue: name, state })
+                .set(state.count(&counts));
+        }
+        self.oldest
+            .get_or_create(&QueueLabels { queue: name })
+            .set(Duration::from_millis(age).as_secs_f64());
+
+        Ok(())
+    }
+
+    pub(crate) fn forget(&self, queue: &'static str) {
+        for state in State::ALL {
+            self.jobs.remove(&StateLabels { queue, state });
+        }
+        self.oldest.remove(&QueueLabels { queue });
+    }
+
+    pub(crate) fn forget_all(&self) {
+        self.jobs.clear();
+        self.oldest.clear();
+    }
+
     pub(crate) fn register(&self, registry: &mut Registry) {
+        registry.register(
+            "laravel_bullmq_queue_jobs",
+            "Unfinished jobs in the queue, by state",
+            self.jobs.clone(),
+        );
+        registry.register(
+            "laravel_bullmq_oldest_waiting_job_age_seconds",
+            "How long the oldest job that is ready to run has waited",
+            self.oldest.clone(),
+        );
         registry.register(
             "laravel_bullmq_job_attempts",
             "Job attempts that ended, by outcome",
@@ -77,21 +202,230 @@ impl Metrics {
     }
 }
 
+/// When a job that never ran became ready, or will.
+fn due(job: &bullmq::Job) -> u64 {
+    job.timestamp()
+        .saturating_add(job.opts().delay.unwrap_or_default())
+}
+
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
-
     use laravel::Application;
     use laravel::config::Env;
     use laravel::time::ToSpan;
     use prometheus_client::encoding::prometheus_text;
     use serde::{Deserialize, Serialize};
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::TcpStream;
-    use tokio::time::{sleep, timeout};
+    use serde_json::json;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt, copy_bidirectional};
+    use tokio::net::{TcpListener, TcpStream};
+    use tokio::sync::watch;
+    use tokio::time::{Instant, sleep, timeout};
 
     use super::*;
     use crate::{Attempt, Bullmq, BullmqServiceProvider, Job, JobOptions};
+
+    fn redis() -> String {
+        std::env::var("REDIS_URL").unwrap_or_else(|_| "redis://127.0.0.1:6379".to_owned())
+    }
+
+    fn application(
+        url: &str,
+        prefix: &str,
+        configure: impl Fn(&mut Queues) + Clone + Send + Sync + 'static,
+    ) -> Application {
+        Application::configure()
+            .replace_env(Env::from_iter([
+                ("REDIS_URL", url),
+                ("QUEUE_PREFIX", prefix),
+            ]))
+            .with_providers(move |providers| {
+                providers.add(BullmqServiceProvider(move |queues: &mut Queues, _: &_| {
+                    configure(queues);
+                }));
+            })
+            .create()
+    }
+
+    /// The jobs by state, in the order of `State::ALL`, and the age of the oldest one.
+    fn backlog(bullmq: &Bullmq, queue: &'static str) -> Option<([u64; 4], f64)> {
+        let metrics = &bullmq.metrics;
+        let oldest = metrics.oldest.get(&QueueLabels { queue })?.get();
+
+        Some((
+            State::ALL.map(|state| {
+                metrics
+                    .jobs
+                    .get(&StateLabels { queue, state })
+                    .unwrap()
+                    .get()
+            }),
+            oldest,
+        ))
+    }
+
+    #[tokio::test]
+    async fn the_backlog_counts_from_when_each_job_became_ready() {
+        let prefix = format!("backlog-{}", std::process::id());
+        let app = application(&redis(), &prefix, |queues| {
+            for queue in ["empty", "waiting", "prioritized", "delayed", "overdue"] {
+                queues.queue(queue);
+            }
+            queues
+                .schedule(
+                    "planned",
+                    Fate {
+                        outcome: "completes".to_owned(),
+                    },
+                )
+                .every(500.milliseconds());
+        });
+        let bullmq = app.resolve::<Bullmq>().await;
+        let queue = async |name| bullmq.queue(name).await.unwrap();
+        let add = async |name, delay| {
+            let queue = queue(name).await;
+            queue.add("job", json!({})).delay(delay).await.unwrap();
+        };
+
+        let started = Instant::now();
+        add("waiting", Duration::ZERO).await;
+        let prioritized = queue("prioritized").await;
+        prioritized.add("job", json!({})).priority(1).await.unwrap();
+        add("delayed", Duration::from_hours(1)).await;
+        add("overdue", Duration::from_millis(500)).await;
+        let schedule = &bullmq.queues.schedules[0];
+        schedule.ensure(&queue("fates").await).await.unwrap();
+        sleep(Duration::from_millis(1500)).await;
+        add("waiting", Duration::ZERO).await;
+        app.tick("bullmq-metrics").await.unwrap();
+
+        let limit = started.elapsed().as_secs_f64();
+        for (name, jobs, ages) in [
+            ("empty", [0, 0, 0, 0], 0.0..=0.0),
+            ("waiting", [2, 0, 0, 0], 1.5..=limit),
+            ("prioritized", [1, 0, 0, 0], 1.5..=limit),
+            ("delayed", [0, 1, 0, 0], 0.0..=0.0),
+            ("overdue", [0, 1, 0, 0], 0.9..=limit - 0.5),
+            ("fates", [0, 1, 0, 0], 0.9..=limit - 0.5),
+        ] {
+            let (counted, age) = backlog(&bullmq, name).unwrap();
+            assert_eq!(counted, jobs, "{name}");
+            assert!(ages.contains(&age), "{name}: {age} isn't in {ages:?}");
+        }
+        let mut registry = Registry::default();
+        bullmq.register_metrics(&mut registry);
+        let mut text = String::new();
+        prometheus_text::encode(&mut text, &registry).unwrap();
+        for sample in [
+            "laravel_bullmq_queue_jobs{queue=\"waiting\",state=\"waiting\"} 2",
+            "laravel_bullmq_queue_jobs{queue=\"empty\",state=\"waiting-children\"} 0",
+            "laravel_bullmq_oldest_waiting_job_age_seconds{queue=\"empty\"} 0.0",
+        ] {
+            assert!(text.lines().any(|line| line == sample), "{sample}\n{text}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_released_job_counts_from_its_last_start_once_it_waits() {
+        let prefix = format!("released-{}", std::process::id());
+        let app = application(&redis(), &prefix, |queues| {
+            queues.job::<Fate>();
+        });
+        let bullmq = app.resolve::<Bullmq>().await;
+        let queue = bullmq.queue("fates").await.unwrap();
+        let release = Fate {
+            outcome: "releases".to_owned(),
+        };
+        app.scope(async || release.dispatch().await.unwrap()).await;
+        sleep(Duration::from_secs(1)).await;
+
+        let started = Instant::now();
+        let worker = application(&redis(), &prefix, |queues| {
+            queues.job::<Fate>();
+        });
+        let workers = worker.resolve::<Bullmq>().await;
+        worker.scope(async || workers.start().await.unwrap()).await;
+        timeout(Duration::from_secs(12), async {
+            while queue.get_delayed_count().await.unwrap() == 0 {
+                sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+        workers.stop().await;
+        app.tick("bullmq-metrics").await.unwrap();
+        assert_eq!(backlog(&bullmq, "fates"), Some(([0, 1, 0, 0], 0.0)));
+
+        queue.promote_jobs(1).await.unwrap();
+        sleep(Duration::from_millis(100)).await;
+        app.tick("bullmq-metrics").await.unwrap();
+        let (jobs, age) = backlog(&bullmq, "fates").unwrap();
+        assert_eq!(jobs, [1, 0, 0, 0]);
+        let limit = started.elapsed().as_secs_f64();
+        assert!((0.1..=limit).contains(&age), "{age} isn't below {limit}");
+    }
+
+    /// Passes connections on to Redis. While it hangs, they stay open without an answer.
+    async fn hanging_redis(hangs: watch::Receiver<bool>) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("redis://{}", listener.local_addr().unwrap());
+        let redis = redis();
+        let address = redis.trim_start_matches("redis://").split('/').next();
+        let address = address.unwrap().to_owned();
+        tokio::spawn(async move {
+            while let Ok((mut client, _)) = listener.accept().await {
+                let (mut hangs, address) = (hangs.clone(), address.clone());
+                tokio::spawn(async move {
+                    let mut server = TcpStream::connect(address).await.unwrap();
+                    tokio::select! {
+                        biased;
+                        _ = hangs.wait_for(|hangs| *hangs) => {}
+                        _ = copy_bidirectional(&mut client, &mut server) => return,
+                    }
+                    let _ = hangs.wait_for(|hangs| !*hangs).await;
+                });
+            }
+        });
+
+        url
+    }
+
+    #[tokio::test]
+    async fn values_disappear_while_redis_hangs_and_after_the_shutdown() {
+        let prefix = format!("hang-metrics-{}", std::process::id());
+        let (hang, hangs) = watch::channel(true);
+        let app = application(&hanging_redis(hangs).await, &prefix, |queues| {
+            queues.queue("cards");
+        });
+        let bullmq = app.resolve::<Bullmq>().await;
+        let empty = Some(([0; 4], 0.0));
+        let measured = async || {
+            timeout(Duration::from_secs(12), async {
+                while app.tick("bullmq-metrics").await.is_err() {}
+            })
+            .await
+            .unwrap();
+        };
+
+        assert!(app.tick("bullmq-metrics").await.is_err());
+        assert_eq!(backlog(&bullmq, "cards"), None);
+        hang.send_replace(false);
+        measured().await;
+        assert_eq!(backlog(&bullmq, "cards"), empty);
+
+        hang.send_replace(true);
+        let began = Instant::now();
+        assert!(app.tick("bullmq-metrics").await.is_err());
+        assert!(began.elapsed() < Duration::from_secs(12));
+        assert_eq!(backlog(&bullmq, "cards"), None);
+        hang.send_replace(false);
+        measured().await;
+        assert_eq!(backlog(&bullmq, "cards"), empty);
+
+        bullmq.stop().await;
+        assert_eq!(backlog(&bullmq, "cards"), None);
+        app.tick("bullmq-metrics").await.unwrap();
+        assert_eq!(backlog(&bullmq, "cards"), None);
+    }
 
     /// Ends its attempts in every way there is.
     #[derive(Serialize, Deserialize)]
@@ -118,21 +452,12 @@ mod tests {
 
     #[tokio::test]
     async fn attempts_are_counted_by_outcome_and_timed() {
-        let url =
-            std::env::var("REDIS_URL").unwrap_or_else(|_| "redis://127.0.0.1:6379".to_owned());
+        let url = redis();
         let prefix = format!("metrics-{}", std::process::id());
-        let app = Application::configure()
-            .replace_env(Env::from_iter([
-                ("REDIS_URL", url.as_str()),
-                ("QUEUE_PREFIX", prefix.as_str()),
-            ]))
-            .with_providers(|providers| {
-                providers.add(BullmqServiceProvider(|queues: &mut Queues, _: &_| {
-                    queues.job::<Fate>();
-                    queues.queue("fates").concurrency(5).lock_for(1.seconds());
-                }));
-            })
-            .create();
+        let app = application(&url, &prefix, |queues| {
+            queues.job::<Fate>();
+            queues.queue("fates").concurrency(5).lock_for(1.seconds());
+        });
         let bullmq = app
             .scope(async || laravel::resolve::<Bullmq>().await.unwrap())
             .await;

@@ -110,7 +110,7 @@ cargo add laravel-bullmq --features opentelemetry
 
 ## Metrics
 
-The `metrics` feature counts and times the attempts of all jobs, so a job doesn't have to do it itself.
+The `metrics` feature counts and times the attempts of all jobs and reports the backlog of all queues, so a job doesn't have to do it itself.
 
 ```shell
 cargo add laravel-bullmq --features metrics
@@ -121,6 +121,8 @@ cargo add prometheus-client@0.26
 | --- | --- | --- |
 | `laravel_bullmq_job_attempts_total` | `queue`, `job_name`, `outcome` | Attempts that ended |
 | `laravel_bullmq_job_attempt_duration_seconds` | `queue`, `job_name` | How long they ran, with buckets from 5 milliseconds to 1 hour |
+| `laravel_bullmq_queue_jobs` | `queue`, `state` | Unfinished jobs in the queue |
+| `laravel_bullmq_oldest_waiting_job_age_seconds` | `queue` | How long the oldest job that is ready to run has waited, or 0 when none is |
 
 | Outcome | Meaning |
 | --- | --- |
@@ -131,6 +133,40 @@ cargo add prometheus-client@0.26
 | `lost` | Stopped, because another process may own the job |
 
 The outcome is what the worker decided. When Redis then refuses the change, the error is in the log and another worker takes the job later. An attempt counts when it ends, so a process that is killed doesn't count the jobs it was running. Every registered job starts at zero.
+
+### Backlog
+
+| State | Meaning |
+| --- | --- |
+| `waiting` | Ready for a worker, also with a priority or on a paused queue |
+| `delayed` | Held back by a delay, a schedule, a release or a retry. A job that is due stays here until a worker looks for its next job |
+| `active` | Running |
+| `waiting-children` | A parent whose children aren't done |
+
+The server reads every registered queue from Redis when it starts and then every 15 seconds, never during a scrape. An empty queue reports zeros. When Redis doesn't answer within 10 seconds, the queue has no values until the next successful read, and a process that shuts down has none either. A missing value means unknown, not empty.
+
+The age counts from when a job was due, not from when it was dispatched:
+
+- A delayed or scheduled job counts once its delay is over, even while it is still `delayed`.
+- BullMQ doesn't keep when a released or retried job became ready again. While it is `waiting`, it counts from the start of its last attempt, so its age includes that run and the delay after it. While it is `delayed`, it doesn't count.
+- Of the jobs with a priority, only the one that runs next counts. Of the delayed ones, only the first 10 are looked at.
+
+The queue is shared, so every process reports the same backlog. Take the maximum over the processes, because a sum counts each job once per process:
+
+```promql
+max by (queue, state) (laravel_bullmq_queue_jobs)
+max by (queue) (laravel_bullmq_oldest_waiting_job_age_seconds)
+```
+
+To add up states or queues, take the maximum first:
+
+```promql
+sum by (queue) (max by (queue, state) (laravel_bullmq_queue_jobs{state=~"waiting|delayed"}))
+```
+
+When several applications report to one Prometheus, add the label that tells them apart, such as `namespace`, to each `by`. Two applications can have a queue with the same name.
+
+### Registration
 
 The crate opens no port and has no global registry. The application registers the metrics once, next to its own, in a registry of [`prometheus-client`](https://crates.io/crates/prometheus-client). It has to depend on the same 0.x version of that crate as this one:
 
