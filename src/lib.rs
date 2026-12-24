@@ -82,6 +82,14 @@ impl<F: Fn(&mut Queues, &Config) + Clone + Send + Sync + 'static> ServiceProvide
             .name("bullmq")
             .immediately()
             .when(|host| host.is_server());
+        #[cfg(feature = "metrics")]
+        app.ticks()
+            .every(Duration::from_secs(15), async |bullmq: Inject<Bullmq>| {
+                bullmq.measure().await
+            })
+            .name("bullmq-metrics")
+            .immediately()
+            .when(|host| host.is_server());
     }
 }
 
@@ -168,10 +176,36 @@ impl Bullmq {
             .clone())
     }
 
-    /// Adds the metrics of all queues to the application's registry. Call it once, where the application registers its own metrics. It needs no Redis.
+    /// Adds the metrics of all queues to the application's registry. Call it once, where the application registers its own metrics. It needs no Redis. The server fills in the backlog of the queues on its own.
     #[cfg(feature = "metrics")]
     pub fn register_metrics(&self, registry: &mut prometheus_client::registry::Registry) {
         self.metrics.register(registry);
+    }
+
+    /// Reads the backlog of every queue. A queue that can't be read reports nothing, so an old value never looks current.
+    #[cfg(feature = "metrics")]
+    async fn measure(&self) -> laravel::Result<()> {
+        let measured = tokio::select! {
+            biased;
+            () = self.stopping.cancelled() => Vec::new(),
+            measured = join_all(self.queues.queues.keys().map(async |name| {
+                let measured = within(&format!("measure the queue `{name}`"), async {
+                    self.metrics.measure(name, &self.queue(name).await?).await
+                })
+                .await;
+                if measured.is_err() {
+                    self.metrics.forget(name);
+                }
+
+                measured
+            })) => measured,
+        };
+        // The shutdown can clear the values just before a last measurement writes them.
+        if self.stopping.is_cancelled() {
+            self.metrics.forget_all();
+        }
+
+        measured.into_iter().collect()
     }
 
     pub(crate) fn queue_of<J: Job>(
@@ -387,6 +421,8 @@ impl Bullmq {
     /// Stops taking jobs and waits for the running ones, up to the configured time.
     pub async fn stop(&self) {
         self.stopping.cancel();
+        #[cfg(feature = "metrics")]
+        self.metrics.forget_all();
         let workers = std::mem::take(&mut self.running.lock().await.workers);
         join_all(workers.iter().map(|(name, worker)| async move {
             if let Err(error) = worker.close(millis(*self.config.drain)).await {
