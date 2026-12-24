@@ -31,8 +31,10 @@ unwrap_used = "warn"
 too_many_lines = "allow"
 
 [dependencies]
+# BUG: @cenk1cenk2 1.5.1 to 1.5.4 require the yanked serde 1.0.229, https://github.com/taskforcesh/bullmq/pull/5319
 bullmq = { package = "bullmq-official", version = "=1.5.0" }
 chrono-tz = "0.10"
+# BUG: @cenk1cenk2 5 reads some patterns differently from the croner 4 that BullMQ 1.5.0 runs them with, so both move together, https://github.com/taskforcesh/bullmq/pull/5319
 croner = "4"
 futures = "0.3"
 humantime = "2"
@@ -41,7 +43,7 @@ laravel_core = { package = "laravel-rust-core", version = "0.5", default-feature
 prometheus-client = { version = "0.26", default-features = false, optional = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-strum = { version = "0.27", features = ["derive"] }
+strum = { version = "0.28", features = ["derive"] }
 thiserror = "2"
 tokio = { version = "1", features = ["macros", "rt", "sync", "time"] }
 tracing = "0.1"
