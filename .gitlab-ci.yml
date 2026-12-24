@@ -46,12 +46,24 @@ test:
   needs:
     - install
 
+doctest:
+  stage: build
+  extends: .rust-test
+  variables:
+    # nextest skips the examples in the docs
+    RUST_TEST_RUNNER: cargo
+    RUST_TEST_ARGS: --doc --all-features
+    RUST_TARGET_CACHE_POLICY: pull
+  needs:
+    - install
+
 version:
   stage: version
   extends: .semantic-release
   needs:
     - lint
     - test
+    - doctest
 
 publish:
   stage: publish
@@ -59,6 +71,7 @@ publish:
   needs:
     - lint
     - test
+    - doctest
   rules:
     - if: $CI_PIPELINE_SOURCE == "merge_request_event"
       interruptible: true

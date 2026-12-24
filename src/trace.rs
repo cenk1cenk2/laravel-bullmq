@@ -3,7 +3,8 @@ use laravel_core::foundation::telemetry::{QUEUE_TARGET, end_now, fail};
 use tracing::field::Empty;
 use tracing::{Instrument, Span};
 
-use crate::{Attempt, Outcome};
+use crate::worker::Outcome;
+use crate::{Attempt, Error};
 
 /// The span of an attempt, with the attributes of a job on Laravel's own queue.
 pub(crate) fn span(queue: &str, job: &bullmq::Job, attempt: &Attempt) -> Span {
@@ -42,10 +43,10 @@ pub(crate) async fn traced<T>(span: Span, work: impl Future<Output = T>) -> T {
 /// Records on the active span how the attempt ended.
 pub(crate) fn end(outcome: Outcome, result: Option<&Result<()>>) {
     let span = Span::current();
-    span.record("outcome", outcome.as_str());
+    span.record("outcome", <&str>::from(outcome));
     match result {
         Some(Ok(())) => {}
         Some(Err(error)) => fail(&span, error),
-        None => fail(&span, &laravel::Error::msg("the lock of the job is lost")),
+        None => fail(&span, &laravel::Error::from(Error::LockLost)),
     }
 }

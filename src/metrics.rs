@@ -8,8 +8,10 @@ use prometheus_client::metrics::family::Family;
 use prometheus_client::metrics::gauge::Gauge;
 use prometheus_client::metrics::histogram::Histogram;
 use prometheus_client::registry::Registry;
+use strum::VariantArray;
 
-use crate::{Outcome, Queues, millis, now};
+use crate::worker::Outcome;
+use crate::{Error, Queues, millis, now};
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, EncodeLabelSet)]
 pub(crate) struct JobLabels {
@@ -26,7 +28,7 @@ pub(crate) struct AttemptLabels {
 
 impl EncodeLabelValue for Outcome {
     fn encode(&self, encoder: &mut LabelValueEncoder) -> std::fmt::Result {
-        self.as_str().encode(encoder)
+        <&str>::from(self).encode(encoder)
     }
 }
 
@@ -42,7 +44,8 @@ pub(crate) struct StateLabels {
 }
 
 /// Where a job is before it finishes.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, strum::IntoStaticStr, strum::VariantArray)]
+#[strum(serialize_all = "kebab-case")]
 enum State {
     /// Ready for a worker, also with a priority or on a paused queue.
     Waiting,
@@ -54,13 +57,6 @@ enum State {
 }
 
 impl State {
-    const ALL: [Self; 4] = [
-        Self::Waiting,
-        Self::Delayed,
-        Self::Active,
-        Self::WaitingChildren,
-    ];
-
     fn count(self, counts: &JobCounts) -> u64 {
         match self {
             Self::Waiting => counts.waiting + counts.prioritized + counts.paused,
@@ -73,13 +69,7 @@ impl State {
 
 impl EncodeLabelValue for State {
     fn encode(&self, encoder: &mut LabelValueEncoder) -> std::fmt::Result {
-        match self {
-            Self::Waiting => "waiting",
-            Self::Delayed => "delayed",
-            Self::Active => "active",
-            Self::WaitingChildren => "waiting-children",
-        }
-        .encode(encoder)
+        <&str>::from(self).encode(encoder)
     }
 }
 
@@ -97,6 +87,11 @@ pub(crate) struct Metrics {
 }
 
 impl Metrics {
+    /// The states that hold jobs which are ready to run. `waiting` also reads the list where BullMQ before version 6 put the jobs of a paused queue, and the `wait` of `JobState` doesn't.
+    const READY: [&str; 2] = ["waiting", "prioritized"];
+    /// The last of the jobs in each list that the age looks at.
+    const LAST_CANDIDATE: i64 = 9;
+
     /// Every registered job starts at zero, so a rate sees the first attempt.
     pub(crate) fn new(queues: &Queues) -> Self {
         let metrics = Self {
@@ -115,7 +110,7 @@ impl Metrics {
                 queue,
                 job_name: (*job).to_owned(),
             }));
-            for outcome in Outcome::ALL {
+            for &outcome in Outcome::VARIANTS {
                 drop(metrics.attempts.get_or_create(&AttemptLabels {
                     queue,
                     job_name: (*job).to_owned(),
@@ -132,12 +127,12 @@ impl Metrics {
         &self,
         name: &'static str,
         queue: &bullmq::Queue,
-    ) -> laravel::Result<()> {
+    ) -> Result<(), Error> {
         // The next job isn't always the oldest: a stalled job returns to the front, a higher priority goes first, and a delayed job that ran before doesn't tell when it is due.
         let (counts, ready, delayed) = tokio::try_join!(
             queue.get_job_counts(),
-            queue.get_jobs(&["waiting", "prioritized"], 0, 9, true),
-            queue.get_delayed(0, 9),
+            queue.get_jobs(&Self::READY, 0, Self::LAST_CANDIDATE, true),
+            queue.get_delayed(0, Self::LAST_CANDIDATE),
         )?;
         // BullMQ doesn't keep when it put a job back, so one that ran before counts from its last start.
         let ready = ready
@@ -152,7 +147,7 @@ impl Metrics {
             .min()
             .map_or(0, |since| millis(now()).saturating_sub(since));
 
-        for state in State::ALL {
+        for &state in State::VARIANTS {
             self.jobs
                 .get_or_create(&StateLabels { queue: name, state })
                 .set(state.count(&counts));
@@ -165,7 +160,7 @@ impl Metrics {
     }
 
     pub(crate) fn forget(&self, queue: &'static str) {
-        for state in State::ALL {
+        for &state in State::VARIANTS {
             self.jobs.remove(&StateLabels { queue, state });
         }
         self.oldest.remove(&QueueLabels { queue });
@@ -213,15 +208,17 @@ mod tests {
     use laravel::config::Env;
     use laravel::time::ToSpan;
     use prometheus_client::encoding::prometheus_text;
+    use redis::AsyncCommands;
     use serde::{Deserialize, Serialize};
     use serde_json::json;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt, copy_bidirectional};
+    use tokio::io::copy_bidirectional;
     use tokio::net::{TcpListener, TcpStream};
     use tokio::sync::watch;
     use tokio::time::{Instant, sleep, timeout};
+    use url::Url;
 
     use super::*;
-    use crate::{Attempt, Bullmq, BullmqServiceProvider, Job, JobOptions};
+    use crate::{Attempt, Bullmq, Job, JobOptions, Repeat};
 
     fn redis() -> String {
         std::env::var("REDIS_URL").unwrap_or_else(|_| "redis://127.0.0.1:6379".to_owned())
@@ -238,17 +235,23 @@ mod tests {
                 ("QUEUE_PREFIX", prefix),
             ]))
             .with_providers(move |providers| {
-                providers.add(BullmqServiceProvider(move |queues: &mut Queues, _: &_| {
+                providers.add(crate::ServiceProvider::new(move |queues, _| {
                     configure(queues);
                 }));
             })
             .create()
     }
 
-    /// The jobs by state, in the order of `State::ALL`, and the age. A missing series is `None`.
+    /// The waiting, delayed, active and parent jobs, and the age. A missing series is `None`.
     fn backlog(bullmq: &Bullmq, queue: &'static str) -> ([Option<u64>; 4], Option<f64>) {
         let metrics = &bullmq.metrics;
-        let jobs = State::ALL.map(|state| {
+        let states = [
+            State::Waiting,
+            State::Delayed,
+            State::Active,
+            State::WaitingChildren,
+        ];
+        let jobs = states.map(|state| {
             let jobs = metrics.jobs.get(&StateLabels { queue, state });
             jobs.map(|jobs| jobs.get())
         });
@@ -275,14 +278,11 @@ mod tests {
             ] {
                 queues.queue(queue);
             }
-            queues
-                .schedule(
-                    "planned",
-                    Fate {
-                        outcome: "completes".to_owned(),
-                    },
-                )
-                .every(500.milliseconds());
+            queues.schedule(
+                "planned",
+                Fate::Completes,
+                Repeat::every(500.milliseconds()),
+            );
         });
         let bullmq = app.resolve::<Bullmq>().await;
         let queue = async |name| bullmq.queue(name).await.unwrap();
@@ -301,21 +301,28 @@ mod tests {
         add("requeued", Duration::ZERO).await;
         add("active", Duration::ZERO).await;
         add("paused", Duration::ZERO).await;
-        queue("paused").await.pause().await.unwrap();
+        // BullMQ before version 6 moved the jobs of a paused queue to a list of their own.
+        let paused = queue("paused").await;
+        paused.pause().await.unwrap();
+        let client = redis::Client::open(redis()).unwrap();
+        let mut redis = client.get_multiplexed_async_connection().await.unwrap();
+        let (from, to) = (paused.keys().wait(), paused.keys().paused());
+        let () = redis.rename(from, to).await.unwrap();
         let connection = queue("parent").await.connection().clone();
         let flows = FlowProducer::with_connection(connection, Some(prefix.clone())).unwrap();
         let child = FlowJob::new("job", "child", json!({})).unwrap();
         let parent = FlowJob::new("job", "parent", json!({})).unwrap();
         flows.add(parent.add_child(child)).await.unwrap();
         let schedule = &bullmq.queues.schedules[0];
-        schedule.ensure(&queue("fates").await).await.unwrap();
+        schedule.ensure(&bullmq).await.unwrap();
         sleep(Duration::from_millis(1500)).await;
         for _ in 0..10 {
             add("waiting", Duration::ZERO).await;
         }
         prioritized.add("job", json!({})).priority(1).await.unwrap();
         let take = async |name| {
-            let worker = app.scope(async || bullmq.worker(name, &crate::Queue::default()).await);
+            let worker =
+                app.scope(async || bullmq.worker(name, &crate::QueueOptions::default()).await);
             let worker = worker.await.unwrap();
             worker.get_next_job("token").await.unwrap().unwrap()
         };
@@ -363,10 +370,8 @@ mod tests {
         });
         let bullmq = app.resolve::<Bullmq>().await;
         let queue = bullmq.queue("fates").await.unwrap();
-        let release = Fate {
-            outcome: "releases".to_owned(),
-        };
-        app.scope(async || release.dispatch().await.unwrap()).await;
+        app.scope(async || Fate::Releases.dispatch().await.unwrap())
+            .await;
         sleep(Duration::from_secs(1)).await;
 
         let started = Instant::now();
@@ -396,33 +401,37 @@ mod tests {
         assert!((0.1..=limit).contains(&age), "{age} isn't below {limit}");
     }
 
-    /// Passes connections on to Redis. While it hangs, they stay open without an answer.
-    async fn hanging_redis(hangs: watch::Receiver<bool>) -> String {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!("redis://{}", listener.local_addr().unwrap());
-        let redis = redis();
-        let address = redis.trim_start_matches("redis://").split('/').next();
-        let address = address.unwrap().to_owned();
-        tokio::spawn(async move {
-            while let Ok((mut client, _)) = listener.accept().await {
-                let (mut hangs, address) = (hangs.clone(), address.clone());
-                tokio::spawn(async move {
-                    let mut server = TcpStream::connect(address).await.unwrap();
-                    tokio::select! {
-                        biased;
-                        _ = hangs.wait_for(|hangs| *hangs) => {}
-                        _ = copy_bidirectional(&mut client, &mut server) => return,
-                    }
-                    let _ = hangs.wait_for(|hangs| !*hangs).await;
-                });
-            }
-        });
-
-        url
-    }
-
     #[tokio::test]
     async fn values_disappear_while_redis_hangs_and_after_the_shutdown() {
+        /// Passes connections on to Redis. While it hangs, they stay open without an answer.
+        async fn hanging_redis(hangs: watch::Receiver<bool>) -> String {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let mut url = Url::parse(&redis()).unwrap();
+            let address = (
+                url.host_str().unwrap().to_owned(),
+                url.port().unwrap_or(6379),
+            );
+            url.set_host(Some("127.0.0.1")).unwrap();
+            url.set_port(Some(listener.local_addr().unwrap().port()))
+                .unwrap();
+            tokio::spawn(async move {
+                while let Ok((mut client, _)) = listener.accept().await {
+                    let (mut hangs, address) = (hangs.clone(), address.clone());
+                    tokio::spawn(async move {
+                        let mut server = TcpStream::connect(address).await.unwrap();
+                        tokio::select! {
+                            biased;
+                            _ = hangs.wait_for(|hangs| *hangs) => {}
+                            _ = copy_bidirectional(&mut client, &mut server) => return,
+                        }
+                        let _ = hangs.wait_for(|hangs| !*hangs).await;
+                    });
+                }
+            });
+
+            url.into()
+        }
+
         let prefix = format!("hang-metrics-{}", std::process::id());
         let (hang, hangs) = watch::channel(true);
         let app = application(&hanging_redis(hangs).await, &prefix, |queues| {
@@ -464,8 +473,12 @@ mod tests {
 
     /// Ends its attempts in every way there is.
     #[derive(Serialize, Deserialize)]
-    struct Fate {
-        outcome: String,
+    enum Fate {
+        Completes,
+        Fails,
+        Panics,
+        Releases,
+        Hangs,
     }
 
     impl Job for Fate {
@@ -474,12 +487,12 @@ mod tests {
             JobOptions::new().queue("fates").tries(2)
         }
         async fn handle(self, attempt: &Attempt) -> laravel::Result<()> {
-            match self.outcome.as_str() {
-                "fails" => return Err(laravel::Error::msg("it fails")),
-                "panics" => panic!("it panics"),
-                "releases" => attempt.release(1.hours()),
-                "hangs" => sleep(Duration::from_secs(60)).await,
-                _ => sleep(Duration::from_millis(60)).await,
+            match self {
+                Self::Fails => return Err(laravel::Error::msg("it fails")),
+                Self::Panics => panic!("it panics"),
+                Self::Releases => attempt.release(1.hours()),
+                Self::Hangs => sleep(Duration::from_secs(60)).await,
+                Self::Completes => sleep(Duration::from_millis(60)).await,
             }
             Ok(())
         }
@@ -497,7 +510,14 @@ mod tests {
             .scope(async || laravel::resolve::<Bullmq>().await.unwrap())
             .await;
         let attempts = || {
-            Outcome::ALL.map(|outcome| {
+            [
+                Outcome::Completed,
+                Outcome::Released,
+                Outcome::Retried,
+                Outcome::Failed,
+                Outcome::Lost,
+            ]
+            .map(|outcome| {
                 let labels = AttemptLabels {
                     queue: "fates",
                     job_name: "fate".to_owned(),
@@ -527,20 +547,24 @@ mod tests {
 
         app.scope(async || {
             bullmq.start().await.unwrap();
-            for outcome in ["completes", "fails", "panics", "releases", "hangs"] {
-                let outcome = outcome.to_owned();
-                Fate { outcome }.dispatch().await.unwrap();
+            for fate in [
+                Fate::Completes,
+                Fate::Fails,
+                Fate::Panics,
+                Fate::Releases,
+                Fate::Hangs,
+            ] {
+                fate.dispatch().await.unwrap();
             }
         })
         .await;
         reach([1, 1, 2, 2, 0]).await;
-        let address = url.trim_start_matches("redis://").split('/').next();
-        let mut redis = TcpStream::connect(address.unwrap()).await.unwrap();
-        let steal = format!("SET {prefix}:fates:5:lock another-worker\r\n");
-        redis.write_all(steal.as_bytes()).await.unwrap();
-        let mut answer = [0; 5];
-        redis.read_exact(&mut answer).await.unwrap();
-        assert_eq!(&answer, b"+OK\r\n");
+        let redis = redis::Client::open(url).unwrap();
+        let mut redis = redis.get_multiplexed_async_connection().await.unwrap();
+        let queue = bullmq.queue("fates").await.unwrap();
+        let hanging = queue.get_active(0, 0).await.unwrap().remove(0);
+        let lock = format!("{}:lock", queue.keys().job_key(hanging.id()));
+        let () = redis.set(lock, "another-worker").await.unwrap();
         reach([1, 1, 2, 2, 1]).await;
 
         let (count, seconds) = duration();

@@ -1,22 +1,35 @@
+//! Jobs, queues and schedules on a real Redis or Valkey.
+
+use std::collections::HashMap;
+use std::panic::AssertUnwindSafe;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
+use futures::FutureExt;
 use laravel::Application;
 use laravel::config::Env;
 use laravel::time::ToSpan;
+use laravel_bullmq::bullmq;
+use laravel_bullmq::bullmq::job_scheduler::RepeatOptions;
+use laravel_bullmq::chrono_tz::Tz;
+use laravel_bullmq::croner::Cron;
+use laravel_bullmq::croner::errors::CronError;
 use laravel_bullmq::{
-    Attempt, Bullmq, BullmqConfig, BullmqServiceProvider, Job, JobOptions, Queues,
+    Attempt, Bullmq, Error, Job, JobOptions, Operation, QueueLimit, Queues, Repeat, ServiceProvider,
 };
+use redis::AsyncCommands;
+use redis::acl::Rule;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::Notify;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::time::{sleep, timeout};
+use url::Url;
 
 type Entry = (String, u32, Instant);
 
-static LOGS: LazyLock<Mutex<std::collections::HashMap<String, UnboundedSender<Entry>>>> =
+static LOGS: LazyLock<Mutex<HashMap<String, UnboundedSender<Entry>>>> =
     LazyLock::new(Mutex::default);
 
 fn listen(test: &str) -> UnboundedReceiver<Entry> {
@@ -30,7 +43,7 @@ fn log(test: &str, what: impl Into<String>, number: u32) {
 }
 
 async fn next(entries: &mut UnboundedReceiver<Entry>) -> Entry {
-    tokio::time::timeout(Duration::from_secs(12), entries.recv())
+    timeout(Duration::from_secs(12), entries.recv())
         .await
         .expect("a job ran")
         .unwrap()
@@ -40,15 +53,15 @@ async fn expect(entries: &mut UnboundedReceiver<Entry>, what: &str) {
     assert_eq!(next(entries).await.0, what);
 }
 
+fn redis() -> String {
+    std::env::var("REDIS_URL").unwrap_or_else(|_| "redis://127.0.0.1:6379".to_owned())
+}
+
 fn application(
     test: &str,
     configure: impl Fn(&mut Queues) + Clone + Send + Sync + 'static,
 ) -> Application {
-    application_on(
-        &std::env::var("REDIS_URL").unwrap_or_else(|_| "redis://127.0.0.1:6379".to_owned()),
-        test,
-        configure,
-    )
+    application_with(&[("REDIS_URL", &redis())], test, configure)
 }
 
 fn application_on(
@@ -56,16 +69,20 @@ fn application_on(
     test: &str,
     configure: impl Fn(&mut Queues) + Clone + Send + Sync + 'static,
 ) -> Application {
+    application_with(&[("REDIS_URL", url)], test, configure)
+}
+
+fn application_with(
+    settings: &[(&str, &str)],
+    test: &str,
+    configure: impl Fn(&mut Queues) + Clone + Send + Sync + 'static,
+) -> Application {
     let prefix = format!("{test}-{}", std::process::id());
+    let prefix = ("QUEUE_PREFIX", prefix.as_str());
     Application::configure()
-        .replace_env(Env::from_iter([
-            ("REDIS_URL", url),
-            ("QUEUE_PREFIX", prefix.as_str()),
-        ]))
+        .replace_env(Env::from_iter(settings.iter().copied().chain([prefix])))
         .with_providers(move |providers| {
-            providers.add(BullmqServiceProvider(move |queues: &mut Queues, _: &_| {
-                configure(queues)
-            }));
+            providers.add(ServiceProvider::new(move |queues, _| configure(queues)));
         })
         .create()
 }
@@ -77,7 +94,7 @@ async fn start(app: &Application) {
             .unwrap()
             .start()
             .await
-            .unwrap()
+            .unwrap();
     })
     .await;
 }
@@ -233,7 +250,7 @@ async fn trailing(test: &str, retry: bool) {
                 && (self.retry || !RELEASED.swap(true, Ordering::SeqCst))
             {
                 for version in [2, 3] {
-                    Update {
+                    Self {
                         test: self.test.clone(),
                         version,
                         ..self
@@ -263,7 +280,7 @@ async fn trailing(test: &str, retry: bool) {
         }
         .dispatch()
         .await
-        .unwrap()
+        .unwrap();
     })
     .await;
     let resumed = if retry { 2 } else { 1 };
@@ -307,49 +324,53 @@ async fn a_due_job_waiting_for_the_rate_limit_drops_its_duplicate() {
     assert!(entries.try_recv().is_err());
 }
 
-/// Releases three times, fails `fails` times, then finishes.
-#[derive(Serialize, Deserialize)]
-struct Flaky {
-    test: String,
-    releases: u32,
-    fails: u32,
-    panics: bool,
-}
-
-static STARTS: Mutex<u32> = Mutex::new(0);
-
-impl Job for Flaky {
-    const NAME: &'static str = "flaky";
-    fn options() -> JobOptions {
-        JobOptions::new()
-            .tries(3)
-            .exponential_backoff(500.milliseconds())
-    }
-    async fn handle(self, attempt: &Attempt) -> laravel::Result<()> {
-        log(
-            &self.test,
-            if attempt.is_last() { "last" } else { "run" },
-            attempt.number(),
-        );
-        let starts = {
-            let mut starts = STARTS.lock().unwrap();
-            *starts += 1;
-            *starts
-        };
-        if starts <= self.releases {
-            attempt.release(400.milliseconds());
-            return Ok(());
-        }
-        if attempt.number() <= self.fails {
-            assert!(!self.panics, "asked to");
-            return Err(anyhow::anyhow!("down").context("read document").into());
-        }
-        Ok(())
-    }
-}
-
 #[tokio::test]
 async fn a_release_uses_no_try_and_errors_back_off_until_the_last_try() {
+    /// Releases three times, fails `fails` times, then finishes.
+    #[derive(Serialize, Deserialize)]
+    struct Flaky {
+        test: String,
+        releases: u32,
+        fails: u32,
+        panics: bool,
+    }
+
+    impl Job for Flaky {
+        const NAME: &'static str = "flaky";
+        fn options() -> JobOptions {
+            JobOptions::new()
+                .tries(3)
+                .exponential_backoff(500.milliseconds())
+        }
+        #[expect(
+            clippy::unused_async_trait_impl,
+            reason = "this job has nothing to await"
+        )]
+        async fn handle(self, attempt: &Attempt) -> laravel::Result<()> {
+            static STARTS: Mutex<u32> = Mutex::new(0);
+
+            log(
+                &self.test,
+                if attempt.is_last() { "last" } else { "run" },
+                attempt.number(),
+            );
+            let starts = {
+                let mut starts = STARTS.lock().unwrap();
+                *starts += 1;
+                *starts
+            };
+            if starts <= self.releases {
+                attempt.release(400.milliseconds());
+                return Ok(());
+            }
+            if attempt.number() <= self.fails {
+                assert!(!self.panics, "asked to");
+                return Err(anyhow::anyhow!("down").context("read document").into());
+            }
+            Ok(())
+        }
+    }
+
     let test = "retries";
     let mut entries = listen(test);
     let app = application(test, |queues| {
@@ -428,7 +449,7 @@ async fn a_release_uses_no_try_and_errors_back_off_until_the_last_try() {
     stop(&app).await;
 }
 
-/// Runs until shutdown.
+/// Runs until shutdown, and logs how often it started.
 #[derive(Serialize, Deserialize)]
 struct Long {
     test: String,
@@ -440,11 +461,7 @@ impl Job for Long {
     async fn handle(self, attempt: &Attempt) -> laravel::Result<()> {
         log(
             &self.test,
-            laravel::config()
-                .section::<laravel_bullmq::BullmqConfig>()
-                .drain
-                .as_secs()
-                .to_string(),
+            attempt.job().attempts_started().to_string(),
             attempt.number(),
         );
         tokio::select! {
@@ -455,7 +472,7 @@ impl Job for Long {
     }
 }
 
-async fn counts(app: &Application, queue: &str) -> [u64; 4] {
+async fn counts(app: &Application, queue: &'static str) -> [u64; 4] {
     app.scope(async || {
         let queue = laravel::resolve::<Bullmq>()
             .await
@@ -473,7 +490,7 @@ async fn counts(app: &Application, queue: &str) -> [u64; 4] {
     .await
 }
 
-async fn settle(app: &Application, queue: &str, expected: [u64; 4]) {
+async fn settle(app: &Application, queue: &'static str, expected: [u64; 4]) {
     let began = Instant::now();
     while counts(app, queue).await != expected {
         assert!(
@@ -503,15 +520,17 @@ async fn a_long_job_finishes_in_the_next_process_after_a_shutdown() {
             }
             .dispatch()
             .await
-            .unwrap()
+            .unwrap();
         })
         .await;
-    assert_eq!(next(&mut entries).await.1, 1);
+    let first = next(&mut entries).await;
+    assert_eq!((first.0.as_str(), first.1), ("1", 1));
     start(&apps[1]).await;
     let began = Instant::now();
     stop(&apps[0]).await;
     assert!(began.elapsed() < Duration::from_secs(1));
-    assert_eq!(next(&mut entries).await.1, 1);
+    let resumed = next(&mut entries).await;
+    assert_eq!((resumed.0.as_str(), resumed.1), ("2", 1));
     settle(&apps[1], "default", [1, 0, 0, 0]).await;
     apps[0]
         .scope(async || assert!(!laravel::resolve::<Bullmq>().await.unwrap().is_ready()))
@@ -538,10 +557,10 @@ fn another_process_finishes_the_job_of_a_crashed_one() {
             }
             .dispatch()
             .await
-            .unwrap()
+            .unwrap();
         })
         .await;
-        next(&mut entries).await;
+        expect(&mut entries, "1").await;
         sleep(Duration::from_secs(5)).await;
         assert!(entries.try_recv().is_err(), "the lock was renewed");
     });
@@ -549,7 +568,7 @@ fn another_process_finishes_the_job_of_a_crashed_one() {
     let app = application(test, configure);
     tokio::runtime::Runtime::new().unwrap().block_on(async {
         start(&app).await;
-        next(&mut entries).await;
+        expect(&mut entries, "2").await;
         settle(&app, "default", [1, 0, 0, 0]).await;
     });
 }
@@ -570,78 +589,101 @@ impl Job for Beat {
     }
 }
 
-const FOREVER: Duration = Duration::from_secs(600);
-
-fn redis() -> String {
-    let url = std::env::var("REDIS_URL").unwrap_or_else(|_| "redis://127.0.0.1:6379".to_owned());
-    url.trim_start_matches("redis://")
-        .split('/')
-        .next()
-        .unwrap()
-        .to_owned()
-}
-
-/// A Redis that stops answering without closing the connection, so nothing fails on its own. While `hangs` is set, a connection pauses before each request that contains `text`, and after each answer that does.
-async fn hanging_redis(text: &'static str, hangs: Arc<AtomicBool>, pause: Duration) -> String {
-    proxy(Fault::Hang(text, hangs, pause)).await
-}
-
+/// What goes wrong between an application and Redis.
 #[derive(Clone)]
 enum Fault {
-    Hang(&'static str, Arc<AtomicBool>, Duration),
+    /// While `hangs` is set, a connection pauses before each request that contains `text`, and after each answer that does. It stays open, so nothing fails on its own.
+    Hang {
+        text: &'static str,
+        hangs: Arc<AtomicBool>,
+        pause: Duration,
+    },
+    /// While `hangs` is set, every connection after the first one never answers.
+    HangLater { hangs: Arc<AtomicBool> },
+    /// Holds back the answer that hands the job of the test `sigterm-next` to a worker.
     HoldNext {
         fetched: Arc<Notify>,
         resume: Arc<Notify>,
     },
-    RejectRelease(Arc<AtomicBool>),
 }
 
+impl Fault {
+    const FOREVER: Duration = Duration::from_mins(10);
+}
+
+/// The bytes that passed since the last match, because a text can arrive in pieces.
+#[derive(Default)]
+struct Passed(Vec<u8>);
+
+impl Passed {
+    fn completes(&mut self, bytes: &[u8], texts: &[&str]) -> bool {
+        self.0.extend_from_slice(bytes);
+        let passed = String::from_utf8_lossy(&self.0);
+        let complete = texts.iter().all(|text| passed.contains(text));
+        if complete {
+            self.0.clear();
+        }
+
+        complete
+    }
+}
+
+/// The URL of a Redis behind the fault, with the credentials and database of the real one.
 async fn proxy(fault: Fault) -> String {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let url = format!("redis://{}", listener.local_addr().unwrap());
+    let mut url = Url::parse(&redis()).unwrap();
+    let address = (
+        url.host_str().unwrap().to_owned(),
+        url.port().unwrap_or(6379),
+    );
+    url.set_host(Some("127.0.0.1")).unwrap();
+    url.set_port(Some(listener.local_addr().unwrap().port()))
+        .unwrap();
     tokio::spawn(async move {
+        let mut connections = 0;
         while let Ok((mut client, _)) = listener.accept().await {
-            let fault = fault.clone();
+            connections += 1;
+            if let Fault::HangLater { hangs } = &fault
+                && connections > 1
+                && hangs.load(Ordering::SeqCst)
+            {
+                tokio::spawn(async move {
+                    let _open = client;
+                    sleep(Fault::FOREVER).await;
+                });
+                continue;
+            }
+            let (fault, address) = (fault.clone(), address.clone());
             tokio::spawn(async move {
-                let mut server = tokio::net::TcpStream::connect(redis()).await.unwrap();
+                let mut server = tokio::net::TcpStream::connect(address).await.unwrap();
                 let (mut request, mut answer) = (vec![0; 65536], vec![0; 65536]);
-                let pause = async |bytes: &[u8]| {
-                    if let Fault::Hang(text, hangs, duration) = &fault
+                let (mut requests, mut answers) = (Passed::default(), Passed::default());
+                let pause = async |passed: &mut Passed, bytes: &[u8]| {
+                    if let Fault::Hang { text, hangs, pause } = &fault
                         && hangs.load(Ordering::SeqCst)
-                        && String::from_utf8_lossy(bytes).contains(text)
+                        && passed.completes(bytes, &[text])
                     {
-                        sleep(*duration).await;
+                        sleep(*pause).await;
                     }
                 };
                 loop {
                     tokio::select! {
                         Ok(size @ 1..) = client.read(&mut request) => {
-                            pause(&request[..size]).await;
-                            if let Fault::RejectRelease(rejected) = &fault {
-                                let command = String::from_utf8_lossy(&request[..size]);
-                                // moveToDelayed passes the marker immediately before the active list.
-                                if command.split_once(":marker\r\n").and_then(|(_, rest)| rest.lines().nth(1))
-                                    .is_some_and(|key| key.ends_with(":active"))
-                                    && !rejected.swap(true, Ordering::SeqCst) {
-                                    client.write_all(b"-ERR release refused\r\n").await.unwrap();
-                                    continue;
-                                }
-                            }
+                            pause(&mut requests, &request[..size]).await;
                             server.write_all(&request[..size]).await.unwrap();
                         }
                         Ok(size @ 1..) = server.read(&mut answer) => {
-                            if let Fault::HoldNext { fetched, resume } = &fault {
-                                let answer = String::from_utf8_lossy(&answer[..size]);
-                                // The metrics read the job too, but only a worker's fetch starts it.
-                                if answer.contains("\"test\":\"sigterm-next\"") && answer.contains("processedOn") {
-                                    fetched.notify_one();
-                                    resume.notified().await;
-                                }
+                            // The metrics read the job too, but only a worker's fetch starts it.
+                            if let Fault::HoldNext { fetched, resume } = &fault
+                                && answers.completes(&answer[..size], &["\"test\":\"sigterm-next\"", "processedOn"])
+                            {
+                                fetched.notify_one();
+                                resume.notified().await;
                             }
                             if client.write_all(&answer[..size]).await.is_err() {
                                 return;
                             }
-                            pause(&answer[..size]).await;
+                            pause(&mut answers, &answer[..size]).await;
                         }
                         else => return,
                     }
@@ -649,7 +691,8 @@ async fn proxy(fault: Fault) -> String {
             });
         }
     });
-    url
+
+    url.into()
 }
 
 #[cfg(unix)]
@@ -741,37 +784,96 @@ async fn sigterm_during_handoff_leaves_the_next_job_for_another_worker() {
 
 #[tokio::test]
 async fn another_worker_finishes_a_job_when_redis_refuses_its_release() {
+    /// The first run waits for the shutdown, and the next one finishes.
+    #[derive(Serialize, Deserialize)]
+    struct Handover {
+        test: String,
+    }
+
+    static STARTED: AtomicBool = AtomicBool::new(false);
+    impl Job for Handover {
+        const NAME: &'static str = "handover";
+
+        async fn handle(self, attempt: &Attempt) -> laravel::Result<()> {
+            log(&self.test, "run", attempt.number());
+            if !STARTED.swap(true, Ordering::SeqCst) {
+                attempt.stopping().await;
+                attempt.release(0.seconds());
+            }
+
+            Ok(())
+        }
+    }
+
     let test = "failed-release";
     let mut entries = listen(test);
-    let rejected = Arc::new(AtomicBool::new(false));
-    let url = proxy(Fault::RejectRelease(rejected.clone())).await;
     let configure = |queues: &mut Queues| {
-        queues.job::<Long>();
+        queues.job::<Handover>();
         queues.queue("default").lock_for(2.seconds());
     };
-    let old = application_on(&url, test, configure);
     let app = application(test, configure);
-    start(&old).await;
-    app.scope(async || {
-        Long {
-            test: test.into(),
-            ms: 1500,
-        }
-        .dispatch()
-        .await
-        .unwrap()
-    })
-    .await;
-    assert_eq!(next(&mut entries).await.1, 1);
-    timeout(Duration::from_secs(5), stop(&old)).await.unwrap();
-    assert!(rejected.load(Ordering::SeqCst));
-    assert!(!old.resolve::<Bullmq>().await.is_ready());
-    assert_eq!(counts(&app, "default").await, [0, 0, 1, 0]);
-    start(&app).await;
-    assert_eq!(next(&mut entries).await.1, 1);
-    settle(&app, "default", [1, 0, 0, 0]).await;
-    stop(&app).await;
-    assert!(entries.try_recv().is_err());
+    let queue = app.resolve::<Bullmq>().await.queue("default").await;
+    let queue = queue.unwrap();
+    let delayed = queue.keys().delayed();
+    let prefix = delayed.strip_suffix("delayed").unwrap();
+
+    let (user, password) = (format!("{test}-{}", std::process::id()), "refused");
+    let mut url = Url::parse(&redis()).unwrap();
+    let client = redis::Client::open(url.as_str()).unwrap();
+    let mut redis = client.get_multiplexed_async_connection().await.unwrap();
+    let everything = [
+        Rule::On,
+        Rule::AddPass(password.to_owned()),
+        Rule::Pattern(format!("{prefix}*")),
+        Rule::AllCommands,
+        Rule::Channel("*".to_owned()),
+    ];
+    let () = redis.acl_setuser_rules(&user, &everything).await.unwrap();
+    url.set_username(&user).unwrap();
+    url.set_password(Some(password)).unwrap();
+    let mut admin = redis.clone();
+
+    let scenario = async {
+        let old = application_on(url.as_str(), test, configure);
+        start(&old).await;
+        app.scope(async || Handover { test: test.into() }.dispatch().await.unwrap())
+            .await;
+        assert_eq!(next(&mut entries).await.1, 1);
+        // The lock can still be renewed, but nothing gets to the delayed jobs.
+        let without_delayed = [Rule::ResetKeys, Rule::Pattern(format!("{prefix}[^d]*"))];
+        let () = redis
+            .acl_setuser_rules(&user, &without_delayed)
+            .await
+            .unwrap();
+        timeout(Duration::from_secs(5), stop(&old)).await.unwrap();
+        let refusals: Vec<HashMap<String, redis::Value>> = redis::cmd("ACL")
+            .arg("LOG")
+            .query_async(&mut redis)
+            .await
+            .unwrap();
+        let field = |refusal: &HashMap<String, redis::Value>, name: &str| {
+            redis::from_redis_value::<String>(refusal[name].clone()).unwrap()
+        };
+        assert!(
+            refusals.iter().any(|refusal| {
+                field(refusal, "username") == user && field(refusal, "object") == delayed
+            }),
+            "Redis refused no release: {refusals:?}"
+        );
+        assert!(!old.resolve::<Bullmq>().await.is_ready());
+        assert_eq!(counts(&app, "default").await, [0, 0, 1, 0]);
+
+        start(&app).await;
+        assert_eq!(next(&mut entries).await.1, 1);
+        settle(&app, "default", [1, 0, 0, 0]).await;
+        stop(&app).await;
+        assert!(entries.try_recv().is_err());
+    };
+    let outcome = AssertUnwindSafe(scenario).catch_unwind().await;
+    let _: usize = admin.acl_deluser(&[&user]).await.unwrap();
+    if let Err(panic) = outcome {
+        std::panic::resume_unwind(panic);
+    }
 }
 
 #[tokio::test]
@@ -779,14 +881,32 @@ async fn the_start_recovers_when_redis_hangs_while_a_worker_connects() {
     let test = "hang-start";
     let mut entries = listen(test);
     let hangs = Arc::new(AtomicBool::new(true));
-    let url = hanging_redis("SETNAME", Arc::clone(&hangs), FOREVER).await;
-    let app = application_on(&url, test, |queues| {
+    let url = proxy(Fault::HangLater {
+        hangs: Arc::clone(&hangs),
+    })
+    .await;
+    let settings = [
+        ("REDIS_URL", url.as_str()),
+        ("QUEUE_REDIS_TIMEOUT", "1500ms"),
+    ];
+    let app = application_with(&settings, test, |queues| {
         queues.job::<Beat>();
     });
     app.scope(async || {
         let bullmq = laravel::resolve::<Bullmq>().await.unwrap();
-        let error = bullmq.start().await.unwrap_err();
-        assert!(error.to_string().contains("prepare the workers"), "{error}");
+        let error = timeout(Duration::from_secs(8), bullmq.start())
+            .await
+            .expect("the limit of the settings holds")
+            .unwrap_err();
+        let Error::Timeout { operation, limit } = &error else {
+            panic!("{error:?}");
+        };
+        assert_eq!(*operation, Operation::PrepareWorker { queue: "default" });
+        assert_eq!(*limit, Duration::from_millis(1500));
+        assert_eq!(
+            error.to_string(),
+            "Redis took longer than 1s 500ms to prepare the worker of the queue `default`"
+        );
         assert!(!bullmq.is_ready());
         hangs.store(false, Ordering::SeqCst);
         bullmq.start().await.unwrap();
@@ -798,6 +918,77 @@ async fn the_start_recovers_when_redis_hangs_while_a_worker_connects() {
 }
 
 #[tokio::test]
+async fn a_dispatch_gives_up_when_redis_hangs_but_its_job_may_be_stored() {
+    let test = "hang-dispatch";
+    let configure = |queues: &mut Queues| {
+        queues.job::<Beat>();
+    };
+    let hangs = Arc::new(AtomicBool::new(true));
+    let url = proxy(Fault::Hang {
+        text: "",
+        hangs: Arc::clone(&hangs),
+        pause: Duration::from_secs(2),
+    })
+    .await;
+    let settings = [("REDIS_URL", url.as_str()), ("QUEUE_REDIS_TIMEOUT", "1s")];
+    let cut_off = application_with(&settings, test, configure);
+    let app = application(test, configure);
+    let queue = app.resolve::<Bullmq>().await.queue("default").await;
+    let queue = queue.unwrap();
+    cut_off
+        .scope(async || {
+            let give_up = async || {
+                let beat = Beat { test: test.into() };
+                let error = timeout(Duration::from_millis(1800), beat.dispatch())
+                    .await
+                    .expect("the limit of the settings holds")
+                    .unwrap_err();
+                let Error::Timeout { operation, limit } = &error else {
+                    panic!("{error:?}");
+                };
+                let (queue, job) = ("default", "beat");
+                assert_eq!(*operation, Operation::DispatchJob { queue, job });
+                assert_eq!(*limit, Duration::from_secs(1));
+            };
+
+            give_up().await;
+            hangs.store(false, Ordering::SeqCst);
+            let bullmq = laravel::resolve::<Bullmq>().await.unwrap();
+            bullmq.queue("default").await.unwrap();
+            assert_eq!(queue.get_waiting_count().await.unwrap(), 0);
+
+            hangs.store(true, Ordering::SeqCst);
+            give_up().await;
+            assert_eq!(queue.get_waiting_count().await.unwrap(), 0);
+            sleep(Duration::from_millis(1500)).await;
+            assert_eq!(queue.get_waiting_count().await.unwrap(), 1);
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn unreadable_data_uses_up_the_tries_and_says_which_job_it_belongs_to() {
+    let app = application("unreadable", |queues| {
+        queues.job::<Render>();
+    });
+    let queue = app.resolve::<Bullmq>().await.queue("cards").await.unwrap();
+    queue
+        .add(Render::NAME, serde_json::json!({ "card": 1, "version": 1 }))
+        .attempts(2)
+        .await
+        .unwrap();
+    start(&app).await;
+    settle(&app, "cards", [0, 1, 0, 0]).await;
+    let failed = queue.get_failed(0, 0).await.unwrap();
+    assert_eq!(failed[0].attempts_made(), 2);
+    assert_eq!(
+        failed[0].failed_reason(),
+        "the data of the job `render` on the queue `cards` can't be read: missing field `test`"
+    );
+    stop(&app).await;
+}
+
+#[tokio::test]
 async fn a_job_does_not_start_when_its_lock_is_not_confirmed() {
     let test = "hang-fetch";
     let mut entries = listen(test);
@@ -805,7 +996,12 @@ async fn a_job_does_not_start_when_its_lock_is_not_confirmed() {
         queues.job::<Beat>();
         queues.queue("default").lock_for(3.seconds());
     };
-    let url = hanging_redis("\"test\"", Arc::new(AtomicBool::new(true)), FOREVER).await;
+    let url = proxy(Fault::Hang {
+        text: "\"test\"",
+        hangs: Arc::new(AtomicBool::new(true)),
+        pause: Fault::FOREVER,
+    })
+    .await;
     let cut_off = application_on(&url, test, configure);
     start(&cut_off).await;
     let app = application(test, configure);
@@ -825,8 +1021,12 @@ async fn a_job_does_not_start_when_the_shutdown_begins_before_its_lock_is_confir
     let configure = |queues: &mut Queues| {
         queues.job::<Beat>();
     };
-    let slow = Arc::new(AtomicBool::new(true));
-    let url = hanging_redis("\"test\"", slow, Duration::from_secs(2)).await;
+    let url = proxy(Fault::Hang {
+        text: "\"test\"",
+        hangs: Arc::new(AtomicBool::new(true)),
+        pause: Duration::from_secs(2),
+    })
+    .await;
     let stopped = application_on(&url, test, configure);
     start(&stopped).await;
     let app = application(test, configure);
@@ -849,7 +1049,12 @@ async fn a_job_stops_before_its_lock_expires_when_redis_hangs() {
     let test = "hang";
     let mut entries = listen(test);
     let hangs = Arc::new(AtomicBool::new(false));
-    let url = hanging_redis("", Arc::clone(&hangs), FOREVER).await;
+    let url = proxy(Fault::Hang {
+        text: "",
+        hangs: Arc::clone(&hangs),
+        pause: Fault::FOREVER,
+    })
+    .await;
     let app = application_on(&url, test, |queues| {
         queues.job::<Beat>();
         queues.queue("default").lock_for(3.seconds());
@@ -870,35 +1075,35 @@ async fn a_job_stops_before_its_lock_expires_when_redis_hangs() {
     assert!(last - began < Duration::from_secs(3) && last - began > Duration::from_millis(500));
 }
 
-/// Counts in the context, which has to be new for each job.
-#[derive(Serialize, Deserialize)]
-struct Count {
-    test: String,
-    value: u32,
-}
-
-impl Job for Count {
-    const NAME: &'static str = "count";
-    fn options() -> JobOptions {
-        JobOptions::new().queue("counts")
-    }
-    async fn handle(self, _: &Attempt) -> laravel::Result<()> {
-        let began = Instant::now();
-        let leaked = laravel::context::has("seen")
-            || laravel::once(|| async { Instant::now() }).await < began;
-        laravel::context::add("seen", self.value);
-        log(
-            &self.test,
-            if leaked { "leaked" } else { "clean" },
-            self.value,
-        );
-        sleep(Duration::from_millis(300)).await;
-        Ok(())
-    }
-}
-
 #[tokio::test]
 async fn global_limits_hold_across_processes_and_each_job_has_its_own_context() {
+    /// Counts in the context, which has to be new for each job.
+    #[derive(Serialize, Deserialize)]
+    struct Count {
+        test: String,
+        value: u32,
+    }
+
+    impl Job for Count {
+        const NAME: &'static str = "count";
+        fn options() -> JobOptions {
+            JobOptions::new().queue("counts")
+        }
+        async fn handle(self, _: &Attempt) -> laravel::Result<()> {
+            let began = Instant::now();
+            let leaked = laravel::context::has("seen")
+                || laravel::once(|| async { Instant::now() }).await < began;
+            laravel::context::add("seen", self.value);
+            log(
+                &self.test,
+                if leaked { "leaked" } else { "clean" },
+                self.value,
+            );
+            sleep(Duration::from_millis(300)).await;
+            Ok(())
+        }
+    }
+
     let test = "limits";
     let mut entries = listen(test);
     let apps = [0, 1].map(|_| {
@@ -1042,10 +1247,8 @@ async fn on_finish_runs_in_its_own_job_even_when_another_finishes_first() {
 async fn vienna_midnight_is_23_utc_in_winter_and_22_utc_in_summer() {
     let app = application("vienna", |queues| {
         for (id, pattern) in [("winter", "0 0 15 1 *"), ("summer", "0 0 15 7 *")] {
-            queues
-                .schedule(id, Sweep {})
-                .cron(pattern)
-                .timezone("Europe/Vienna");
+            let repeat = Repeat::cron(pattern.parse().unwrap(), Tz::Europe__Vienna);
+            queues.schedule(id, Sweep {}, repeat);
         }
     });
     start(&app).await;
@@ -1077,7 +1280,7 @@ async fn vienna_midnight_is_23_utc_in_winter_and_22_utc_in_summer() {
     stop(&app).await;
 }
 
-/// Has no data, which BullMQ stores as nothing.
+/// Has no data, which `BullMQ` stores as nothing.
 #[derive(Serialize, Deserialize)]
 struct Sweep {}
 
@@ -1086,48 +1289,54 @@ impl Job for Sweep {
     fn options() -> JobOptions {
         JobOptions::new().queue("sweep")
     }
+    #[expect(
+        clippy::unused_async_trait_impl,
+        reason = "this job has nothing to await"
+    )]
     async fn handle(self, _: &Attempt) -> laravel::Result<()> {
         log("schedules", "sweep", 0);
         Ok(())
     }
 }
 
-#[derive(Serialize, Deserialize)]
-struct Rotate {
-    account: String,
-}
-
-static TRIES: AtomicU32 = AtomicU32::new(3);
-
-impl Job for Rotate {
-    const NAME: &'static str = "rotate";
-    fn options() -> JobOptions {
-        JobOptions::new()
-            .queue("sweep")
-            .tries(TRIES.load(Ordering::Relaxed))
-            .exponential_backoff(1.seconds())
-    }
-    async fn handle(self, _: &Attempt) -> laravel::Result<()> {
-        log("schedules", "rotate", 0);
-        Ok(())
-    }
-}
-
 #[tokio::test]
 async fn schedules_run_once_across_processes_and_repair_themselves() {
+    #[derive(Serialize, Deserialize)]
+    struct Rotate {
+        account: String,
+    }
+
+    static TRIES: AtomicU32 = AtomicU32::new(3);
+
+    impl Job for Rotate {
+        const NAME: &'static str = "rotate";
+        fn options() -> JobOptions {
+            JobOptions::new()
+                .queue("sweep")
+                .tries(TRIES.load(Ordering::Relaxed))
+                .exponential_backoff(1.seconds())
+        }
+        #[expect(
+            clippy::unused_async_trait_impl,
+            reason = "this job has nothing to await"
+        )]
+        async fn handle(self, _: &Attempt) -> laravel::Result<()> {
+            log("schedules", "rotate", 0);
+            Ok(())
+        }
+    }
+
     let test = "schedules";
     let mut entries = listen(test);
     let plan = |queues: &mut Queues| {
-        queues.schedule("sweep", Sweep {}).every(2.seconds());
-        queues
-            .schedule(
-                "midnight",
-                Rotate {
-                    account: "gitlab".into(),
-                },
-            )
-            .cron("0 0 * * *")
-            .timezone("Europe/Vienna");
+        queues.schedule("sweep", Sweep {}, Repeat::every(2.seconds()));
+        queues.schedule(
+            "midnight",
+            Rotate {
+                account: "gitlab".into(),
+            },
+            Repeat::cron("0 0 * * *".parse().unwrap(), Tz::Europe__Vienna),
+        );
     };
     let apps = [application(test, plan), application(test, plan)];
     let queue = apps[0]
@@ -1210,7 +1419,7 @@ async fn schedules_run_once_across_processes_and_repair_themselves() {
     queue
         .upsert_job_scheduler(
             "foreign",
-            laravel_bullmq::bullmq::job_scheduler::RepeatOptions {
+            RepeatOptions {
                 every: Some(3_600_000),
                 ..Default::default()
             },
@@ -1224,8 +1433,7 @@ async fn schedules_run_once_across_processes_and_repair_themselves() {
     let app = application(test, |queues| {
         queues.job::<Rotate>();
         queues
-            .schedule("sweep", Sweep {})
-            .every(2.seconds())
+            .schedule("sweep", Sweep {}, Repeat::every(2.seconds()))
             .when(false);
     });
     start(&app).await;
@@ -1294,7 +1502,7 @@ async fn concurrent_starts_make_one_worker_which_a_stop_ends() {
     });
     let dispatch = async || {
         app.scope(async || FirstRun { test: test.into() }.dispatch().await.unwrap())
-            .await
+            .await;
     };
     dispatch().await;
     dispatch().await;
@@ -1310,40 +1518,196 @@ async fn concurrent_starts_make_one_worker_which_a_stop_ends() {
 }
 
 #[tokio::test]
-async fn wrong_settings_are_refused_before_redis_changes() {
-    let app = application("settings", |queues| {
-        queues.queue("cards").global_concurrency(3);
-        queues.schedule("sweep", Sweep {}).every(1.hours());
-        queues.schedule("sweep", Sweep {}).every(2.hours());
-    });
-    app.scope(async || {
-        let bullmq = laravel::resolve::<Bullmq>().await.unwrap();
-        let error = bullmq.start().await.unwrap_err();
-        assert!(
-            error.to_string().contains("two schedules `sweep`"),
-            "{error}"
-        );
-        let limit = bullmq.queue("cards").await.unwrap();
-        assert_eq!(limit.get_global_concurrency().await.unwrap(), None);
-    })
-    .await;
-    for (pattern, zone) in [("0 0 * *", "Europe/Vienna"), ("0 0 * * *", "Europe/Wien")] {
-        let app = application("cron", move |queues| {
-            queues.queue("cards").global_concurrency(3);
-            queues
-                .schedule("sweep", Sweep {})
-                .cron(pattern)
-                .timezone(zone);
-        });
-        app.scope(async || {
-            let bullmq = laravel::resolve::<Bullmq>().await.unwrap();
-            let error = bullmq.start().await.unwrap_err();
-            assert!(error.to_string().contains("invalid"), "{error}");
-            let limit = bullmq.queue("cards").await.unwrap();
-            assert_eq!(limit.get_global_concurrency().await.unwrap(), None);
-        })
-        .await;
+async fn a_wrong_registration_stops_the_application_and_says_what_is_wrong() {
+    #[derive(Serialize, Deserialize)]
+    struct Untried {}
+
+    impl Job for Untried {
+        const NAME: &'static str = "untried";
+        fn options() -> JobOptions {
+            JobOptions::new().tries(0)
+        }
+        #[expect(
+            clippy::unused_async_trait_impl,
+            reason = "this job has nothing to await"
+        )]
+        async fn handle(self, _: &Attempt) -> laravel::Result<()> {
+            Ok(())
+        }
     }
+
+    /// JSON has no map with keys like these.
+    #[derive(Default, Serialize, Deserialize)]
+    struct Unstorable(HashMap<(u8, u8), u8>);
+
+    impl Job for Unstorable {
+        const NAME: &'static str = "unstorable";
+        #[expect(
+            clippy::unused_async_trait_impl,
+            reason = "this job has nothing to await"
+        )]
+        async fn handle(self, _: &Attempt) -> laravel::Result<()> {
+            Ok(())
+        }
+    }
+
+    type Case = (fn(&mut Queues), fn(&Error) -> bool);
+    let cases: &[Case] = &[
+        (
+            |queues| {
+                queues.queue("cards").concurrency(0);
+            },
+            |error| {
+                matches!(
+                    error,
+                    Error::InvalidQueue {
+                        queue: "cards",
+                        limit: QueueLimit::Concurrency
+                    }
+                )
+            },
+        ),
+        (
+            |queues| {
+                queues.queue("cards").global_concurrency(0);
+            },
+            |error| {
+                matches!(
+                    error,
+                    Error::InvalidQueue {
+                        queue: "cards",
+                        limit: QueueLimit::GlobalConcurrency
+                    }
+                )
+            },
+        ),
+        (
+            |queues| {
+                queues.queue("cards").rate_limit(0, 1.seconds());
+            },
+            |error| {
+                matches!(
+                    error,
+                    Error::InvalidQueue {
+                        queue: "cards",
+                        limit: QueueLimit::RateLimitJobs
+                    }
+                )
+            },
+        ),
+        (
+            |queues| {
+                queues.queue("cards").rate_limit(1, 0.seconds());
+            },
+            |error| {
+                matches!(
+                    error,
+                    Error::InvalidQueue {
+                        queue: "cards",
+                        limit: QueueLimit::RateLimitWindow
+                    }
+                )
+            },
+        ),
+        (
+            |queues| {
+                queues.queue("cards").lock_for(999.milliseconds());
+            },
+            |error| {
+                matches!(
+                    error,
+                    Error::InvalidQueue {
+                        queue: "cards",
+                        limit: QueueLimit::Lock
+                    }
+                )
+            },
+        ),
+        (
+            |queues| {
+                queues.job::<Render>().job::<Impostor>();
+            },
+            |error| {
+                matches!(
+                    error,
+                    Error::DuplicateJob {
+                        queue: "cards",
+                        job: "render"
+                    }
+                )
+            },
+        ),
+        (
+            |queues| {
+                queues.job::<Untried>();
+            },
+            |error| {
+                matches!(
+                    error,
+                    Error::NoTries {
+                        queue: "default",
+                        job: "untried"
+                    }
+                )
+            },
+        ),
+        (
+            |queues| {
+                queues.at_start(Unstorable([((1, 2), 3)].into()));
+            },
+            |error| {
+                matches!(
+                    error,
+                    Error::UnserializableJob {
+                        queue: "default",
+                        job: "unstorable",
+                        ..
+                    }
+                )
+            },
+        ),
+        (
+            |queues| {
+                for hours in [1, 2] {
+                    queues.schedule("sweep", Sweep {}, Repeat::every(hours.hours()));
+                }
+            },
+            |error| matches!(error, Error::DuplicateSchedule { queue: "sweep", schedule } if schedule == "sweep"),
+        ),
+        (
+            |queues| {
+                queues.schedule("never", Sweep {}, Repeat::every(0.seconds()));
+            },
+            |error| matches!(error, Error::ZeroInterval { queue: "sweep", schedule } if schedule == "never"),
+        ),
+        (
+            |queues| {
+                let february = Repeat::cron("0 0 30 2 *".parse().unwrap(), Tz::UTC);
+                queues.schedule("never", Sweep {}, february);
+            },
+            |error| matches!(error, Error::UnreachableCron { queue: "sweep", schedule, .. } if schedule == "never"),
+        ),
+    ];
+    for (number, &(configure, expected)) in cases.iter().enumerate() {
+        let stopped = application("wrong", configure).boot().await.unwrap_err();
+        let error = stopped.downcast_ref::<Error>();
+        assert!(error.is_some_and(expected), "case {number}: {stopped:?}");
+    }
+
+    let app = Application::configure()
+        .replace_env(Env::from_iter([
+            ("REDIS_URL", redis().as_str()),
+            ("QUEUE_PREFIX", "wrong"),
+        ]))
+        .with_providers(|providers| {
+            providers.add(ServiceProvider::new(|_, _| {
+                "0 0 * *".parse::<Cron>()?;
+
+                Ok(())
+            }));
+        })
+        .create();
+    assert!(app.boot().await.unwrap_err().is::<CronError>());
 }
 
 #[tokio::test]
@@ -1356,7 +1720,7 @@ async fn durations_need_a_unit() {
         Application::configure()
             .replace_env(Env::from_iter(required.iter().chain(settings).copied()))
             .with_providers(|providers| {
-                providers.add(BullmqServiceProvider(|_: &mut Queues, _: &_| {}));
+                providers.add(ServiceProvider::new(|_, _| {}));
             })
             .try_create()
     };
@@ -1364,23 +1728,57 @@ async fn durations_need_a_unit() {
         ("QUEUE_RETENTION_COMPLETED", "90m"),
         ("QUEUE_RETENTION_FAILED", "1d"),
         ("QUEUE_DRAIN_TIMEOUT", "1m 30s"),
+        ("QUEUE_REDIS_TIMEOUT", "3s"),
     ])
     .unwrap()
     .scope(async || {
         let config = laravel::config();
-        let config = config.section::<BullmqConfig>();
-        assert_eq!(*config.completed, Duration::from_secs(5400));
-        assert_eq!(*config.failed, Duration::from_secs(86_400));
-        assert_eq!(*config.drain, Duration::from_secs(90));
+        let config = config.section::<laravel_bullmq::Config>();
+        assert_eq!(*config.retention_completed, Duration::from_mins(90));
+        assert_eq!(*config.retention_failed, Duration::from_hours(24));
+        assert_eq!(*config.drain_timeout, Duration::from_secs(90));
+        assert_eq!(*config.redis_timeout, Duration::from_secs(3));
     })
     .await;
     for name in [
         "QUEUE_RETENTION_COMPLETED",
         "QUEUE_RETENTION_FAILED",
         "QUEUE_DRAIN_TIMEOUT",
+        "QUEUE_REDIS_TIMEOUT",
+        "QUEUE_SCHEDULE_INTERVAL",
+        "QUEUE_BACKLOG_INTERVAL",
     ] {
         let error = application(&[(name, "86400")]).err().unwrap();
         assert!(error.to_string().contains(name), "{error}");
+    }
+    let zero = application(&[("QUEUE_SCHEDULE_INTERVAL", "0s")]);
+    assert!(zero.is_err());
+    let zero = application(&[("QUEUE_REDIS_TIMEOUT", "0s")]).unwrap();
+    let error = zero.boot().await.unwrap_err();
+    assert!(matches!(error.downcast_ref(), Some(Error::ZeroTimeout)));
+}
+
+#[tokio::test]
+async fn debug_output_hides_the_password_of_redis() {
+    for url in [
+        "redis://:secret@cache:6379/2",
+        "redis+unix:///run/redis.sock?pass=secret",
+        "secret, which is no URL",
+    ] {
+        let app = application_on(url, "password", |_| {});
+        let bullmq = app.resolve::<Bullmq>().await;
+        let config = app
+            .scope(async || {
+                format!(
+                    "{:?}",
+                    laravel::config().section::<laravel_bullmq::Config>()
+                )
+            })
+            .await;
+        for text in [config, format!("{:?}", *bullmq)] {
+            assert!(!text.contains("secret"), "{text}");
+            assert!(text.contains("redis_timeout"), "{text}");
+        }
     }
 }
 
@@ -1388,69 +1786,92 @@ async fn durations_need_a_unit() {
 #[tokio::test]
 async fn a_schedule_that_lost_its_next_run_gets_a_new_one() {
     let app = application("lost", |queues| {
-        queues
-            .schedule(
-                "nightly",
-                Rotate {
-                    account: "a".into(),
-                },
-            )
-            .cron("0 0 * * *");
+        let midnight = Repeat::cron("0 0 * * *".parse().unwrap(), Tz::UTC);
+        queues.schedule("nightly", Sweep {}, midnight);
     });
     start(&app).await;
-    app.scope(async || {
-        let queue = laravel::resolve::<Bullmq>()
-            .await
-            .unwrap()
-            .queue("sweep")
-            .await
-            .unwrap();
-        let id = format!(
-            "repeat:nightly:{}",
-            queue
-                .get_job_scheduler("nightly")
-                .await
-                .unwrap()
-                .unwrap()
-                .next
-                .unwrap()
-        );
-        let prefix = format!("lost-{}:sweep", std::process::id());
-        let mut connection = tokio::net::TcpStream::connect(redis()).await.unwrap();
-        connection
-            .write_all(format!("ZREM {prefix}:delayed {id}\r\nDEL {prefix}:{id}\r\n").as_bytes())
-            .await
-            .unwrap();
-        assert_eq!(connection.read(&mut [0; 64]).await.unwrap() % 4, 0);
-        sleep(Duration::from_millis(100)).await;
-        assert_eq!(queue.get_delayed_count().await.unwrap(), 0);
-        laravel::resolve::<Bullmq>()
-            .await
-            .unwrap()
-            .start()
-            .await
-            .unwrap();
-        assert_eq!(queue.get_delayed_count().await.unwrap(), 1);
-    })
-    .await;
+    let queue = app.resolve::<Bullmq>().await.queue("sweep").await.unwrap();
+    let scheduler = queue.get_job_scheduler("nightly").await.unwrap().unwrap();
+    let id = format!("repeat:nightly:{}", scheduler.next.unwrap());
+    let redis = redis::Client::open(redis()).unwrap();
+    let mut redis = redis.get_multiplexed_async_connection().await.unwrap();
+    let removed: usize = redis.zrem(queue.keys().delayed(), &id).await.unwrap();
+    let deleted: usize = redis.del(queue.keys().job_key(&id)).await.unwrap();
+    assert_eq!((removed, deleted), (1, 1));
+    assert_eq!(queue.get_delayed_count().await.unwrap(), 0);
+    start(&app).await;
+    assert_eq!(queue.get_delayed_count().await.unwrap(), 1);
     stop(&app).await;
+}
+
+/// Version 2 stored the pattern as it was typed, and Node may store it in its own spelling.
+#[tokio::test]
+async fn a_schedule_in_another_spelling_is_not_written_again() {
+    let configure = |pattern: &'static str| {
+        move |queues: &mut Queues| {
+            queues.schedule(
+                "weekly",
+                Sweep {},
+                Repeat::cron(pattern.parse().unwrap(), Tz::UTC),
+            );
+        }
+    };
+    let app = application("spelling", configure("0 0 * * mon"));
+    let queue = app.resolve::<Bullmq>().await.queue("sweep").await.unwrap();
+    let typed = RepeatOptions {
+        pattern: Some("0 0 * * mon".to_owned()),
+        ..Default::default()
+    };
+    let options = bullmq::JobOptions {
+        attempts: Some(1),
+        ..Default::default()
+    };
+    queue
+        .upsert_job_scheduler("weekly", typed, Some(Sweep::NAME), None, Some(options))
+        .await
+        .unwrap();
+    let pattern = async || {
+        let scheduler = queue.get_job_scheduler("weekly").await.unwrap();
+        scheduler.unwrap().pattern.unwrap()
+    };
+
+    start(&app).await;
+    assert_eq!(pattern().await, "0 0 * * mon");
+    stop(&app).await;
+
+    let changed = application("spelling", configure("0 0 * * 2"));
+    start(&changed).await;
+    assert_eq!(pattern().await, "0 0 * * 2");
+    stop(&changed).await;
 }
 
 #[tokio::test]
 async fn jobs_with_the_same_name_run_on_their_own_queues() {
+    #[derive(Clone, Copy, strum::IntoStaticStr)]
+    #[strum(serialize_all = "kebab-case")]
+    enum Queue {
+        Cards,
+        Boards,
+    }
+
     #[derive(Serialize, Deserialize)]
     struct Board(u32);
 
     impl Job for Board {
         const NAME: &'static str = "render";
         fn options() -> JobOptions {
-            JobOptions::new().queue("boards")
+            JobOptions::new().queue(Queue::Boards)
         }
         fn deduplication_id(&self) -> String {
             self.0.to_string()
         }
-        async fn handle(self, _: &Attempt) -> laravel::Result<()> {
-            log("board-render", "board", 0);
+        #[expect(
+            clippy::unused_async_trait_impl,
+            reason = "this job has nothing to await"
+        )]
+        async fn handle(self, attempt: &Attempt) -> laravel::Result<()> {
+            let job = format!("{} on {}", attempt.name(), attempt.queue());
+            log("board-render", job, 0);
             Ok(())
         }
     }
@@ -1459,6 +1880,7 @@ async fn jobs_with_the_same_name_run_on_their_own_queues() {
     let mut boards = listen("board-render");
     let app = application("same-name", |queues| {
         queues.job::<Render>().job::<Board>();
+        queues.queue(Queue::Boards).global_concurrency(3);
     });
     app.scope(async || {
         render("card-render", 1, 2)
@@ -1470,8 +1892,9 @@ async fn jobs_with_the_same_name_run_on_their_own_queues() {
     })
     .await;
     let bullmq = app.resolve::<Bullmq>().await;
-    for name in ["cards", "boards"] {
-        let queue = bullmq.queue(name).await.unwrap();
+    for (queue, name) in [(Queue::Cards, "cards"), (Queue::Boards, "boards")] {
+        let queue = bullmq.queue(queue).await.unwrap();
+        assert_eq!(queue.name(), name);
         let waiting = queue.get_waiting(0, -1).await.unwrap();
         assert_eq!(waiting.len(), 1);
         assert_eq!(waiting[0].name(), "render");
@@ -1486,12 +1909,20 @@ async fn jobs_with_the_same_name_run_on_their_own_queues() {
     }
     start(&app).await;
     expect(&mut cards, "start 2").await;
-    expect(&mut boards, "board").await;
+    expect(&mut boards, "render on boards").await;
+    let boards = bullmq.queue("boards").await.unwrap();
+    assert_eq!(boards.get_global_concurrency().await.unwrap(), Some(3));
     stop(&app).await;
 }
 
 #[tokio::test]
 async fn schedules_with_the_same_id_and_job_name_run_on_their_own_queues() {
+    #[derive(strum::Display)]
+    #[strum(serialize_all = "kebab-case")]
+    enum Plan {
+        Refresh,
+    }
+
     #[derive(Serialize, Deserialize)]
     struct Group {}
 
@@ -1500,6 +1931,10 @@ async fn schedules_with_the_same_id_and_job_name_run_on_their_own_queues() {
         fn options() -> JobOptions {
             JobOptions::new().queue("groups")
         }
+        #[expect(
+            clippy::unused_async_trait_impl,
+            reason = "this job has nothing to await"
+        )]
         async fn handle(self, _: &Attempt) -> laravel::Result<()> {
             log("scheduled-group", "group", 0);
             Ok(())
@@ -1509,10 +1944,12 @@ async fn schedules_with_the_same_id_and_job_name_run_on_their_own_queues() {
     let mut cards = listen("scheduled-card");
     let mut groups = listen("scheduled-group");
     let app = application("same-schedule", |queues| {
-        queues
-            .schedule("refresh", render("scheduled-card", 1, 3))
-            .every(2.seconds());
-        queues.schedule("refresh", Group {}).every(2.seconds());
+        queues.schedule(
+            Plan::Refresh,
+            render("scheduled-card", 1, 3),
+            Repeat::every(2.seconds()),
+        );
+        queues.schedule(Plan::Refresh, Group {}, Repeat::every(2.seconds()));
     });
     start(&app).await;
     let bullmq = app.resolve::<Bullmq>().await;
@@ -1534,34 +1971,45 @@ impl Job for Impostor {
     fn options() -> JobOptions {
         JobOptions::new().queue("cards")
     }
+    #[expect(
+        clippy::unused_async_trait_impl,
+        reason = "this job has nothing to await"
+    )]
     async fn handle(self, _: &Attempt) -> laravel::Result<()> {
         Ok(())
     }
 }
 
 #[tokio::test]
-#[should_panic(expected = "two jobs are named `render` on the queue `cards`")]
-async fn two_jobs_with_the_same_name_on_one_queue_are_refused() {
-    let app = application("collision", |queues| {
-        queues.job::<Render>().job::<Impostor>();
-    });
-    start(&app).await;
-}
-
-#[tokio::test]
-async fn an_unregistered_job_is_refused_at_dispatch() {
-    let app = application("unregistered", |_| {});
-    app.scope(async || {
-        let error = render("unregistered", 1, 1).dispatch().await.unwrap_err();
-        assert!(
-            error.to_string().contains("`render` isn't registered"),
-            "{error}"
-        );
+async fn a_dispatch_says_what_it_fails_with() {
+    let bare = Application::configure().create();
+    bare.scope(async || {
+        let missing = render("bare", 1, 1).dispatch().await.unwrap_err();
+        assert!(matches!(missing, Error::Container(_)), "{missing:?}");
     })
     .await;
+
     let app = application("impostor", |queues| {
         queues.job::<Render>();
     });
-    app.scope(async || assert!(Impostor {}.dispatch().await.is_err()))
-        .await;
+    app.scope(async || {
+        let refused = Impostor {}.dispatch().await.unwrap_err();
+        assert!(
+            matches!(
+                refused,
+                Error::UnknownJob {
+                    queue: "cards",
+                    job: "render"
+                }
+            ),
+            "{refused:?}"
+        );
+        let bullmq = laravel::resolve::<Bullmq>().await.unwrap();
+        let unknown = bullmq.queue("boards").await.err().unwrap();
+        assert!(
+            matches!(unknown, Error::UnknownQueue("boards")),
+            "{unknown:?}"
+        );
+    })
+    .await;
 }

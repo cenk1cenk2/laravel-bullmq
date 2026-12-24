@@ -1765,6 +1765,8 @@ version = "2.1.1"
 dependencies = [
  "anyhow",
  "bullmq-official",
+ "chrono-tz",
+ "croner",
  "futures",
  "humantime",
  "laravel-rust",
@@ -1772,10 +1774,14 @@ dependencies = [
  "opentelemetry-proto",
  "prometheus-client",
  "prost",
+ "redis",
  "serde",
  "serde_json",
+ "strum",
+ "thiserror",
  "tokio",
  "tracing",
+ "url",
 ]
 
 [[package]]

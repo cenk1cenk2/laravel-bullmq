@@ -6,19 +6,20 @@ use bullmq::options::DeduplicationOptions;
 use bullmq::types::BackoffStrategy;
 use bullmq::worker::CancellationToken;
 use futures::future::BoxFuture;
-use laravel::Result;
 use laravel::time::ExactDuration;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
-use crate::{Bullmq, millis};
+use crate::queues::unserializable;
+use crate::{Bullmq, Error, Operation, millis};
 
-/// A struct with a handler, which BullMQ keeps and runs later. The fields are the job's data.
+/// A struct with a handler, which `BullMQ` keeps and runs later. The fields are the job's data. Register it with [`Queues::job`](crate::Queues::job).
 pub trait Job: Serialize + DeserializeOwned + Send + Sync + 'static {
     /// The name that the queue stores the job under and finds it by.
     const NAME: &'static str;
 
     /// The job's queue, retries and duplicates. Runs on each dispatch, so it can read the config. The queue must stay the same while the application runs.
+    #[must_use]
     fn options() -> JobOptions {
         JobOptions::new()
     }
@@ -28,10 +29,18 @@ pub trait Job: Serialize + DeserializeOwned + Send + Sync + 'static {
         String::new()
     }
 
-    /// Runs the job. An error or a panic fails the try. The future is dropped when another worker may own the job, so every step has to be safe to repeat.
-    fn handle(self, attempt: &Attempt) -> impl Future<Output = Result<()>> + Send;
+    /// Runs the job. An error or a panic fails the try, and `BullMQ` keeps its text with the job. The future is dropped when another worker may own the job, so every step has to be safe to repeat.
+    fn handle(self, attempt: &Attempt) -> impl Future<Output = laravel::Result<()>> + Send;
 
-    /// Await the result to push the job, which needs Redis but no running worker. `Ok` means that BullMQ took the dispatch, also when it dropped it as a duplicate.
+    /// Await the result to push the job, which needs Redis but no running worker. `Ok` means that `BullMQ` took the dispatch, also when it dropped it as a duplicate.
+    ///
+    /// Awaiting fails with [`Error::UnknownJob`] for a job that isn't registered, with [`Error::NoTries`] or [`Error::UnserializableJob`] for one that can't run or be stored, with [`Error::Container`] in an application without the [`ServiceProvider`](crate::ServiceProvider), and with [`Error::Bullmq`] when Redis refuses the job.
+    ///
+    /// It fails with [`Error::Timeout`] when Redis is away or takes longer than [`Config::redis_timeout`](crate::Config::redis_timeout). The job may still have been stored then, so a second dispatch can run it twice, unless a rule for duplicates drops one.
+    ///
+    /// # Panics
+    ///
+    /// Awaiting panics outside of an application, as `laravel::resolve` does.
     fn dispatch(self) -> PendingDispatch<Self> {
         PendingDispatch {
             job: self,
@@ -41,18 +50,19 @@ pub trait Job: Serialize + DeserializeOwned + Send + Sync + 'static {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
-pub(crate) enum Duplicates {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Duplicates {
     Run,
     Debounce(Duration),
     Throttle(Duration),
     Unique,
 }
 
-#[derive(Clone, Debug)]
+/// The queue of a job, its retries and what happens to its duplicates.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct JobOptions {
     pub(crate) queue: &'static str,
-    tries: u32,
+    pub(crate) tries: u32,
     backoff: Option<Duration>,
     duplicates: Duplicates,
 }
@@ -69,20 +79,23 @@ impl Default for JobOptions {
 }
 
 impl JobOptions {
+    /// One try on the queue `default`, where every duplicate runs.
+    #[must_use]
     pub fn new() -> Self {
         Self::default()
     }
 
+    /// Runs the job on this queue. The name is a string or the application's own enum, such as one that derives `strum::IntoStaticStr`.
     #[must_use]
-    pub fn queue(mut self, queue: &'static str) -> Self {
-        self.queue = queue;
+    pub fn queue(mut self, queue: impl Into<&'static str>) -> Self {
+        self.queue = queue.into();
         self
     }
 
-    /// Runs the job at most this many times. A release doesn't count.
+    /// Runs the job at most this many times, which has to be at least once. Unlike in Laravel, a release doesn't count.
     #[must_use]
     pub fn tries(mut self, tries: u32) -> Self {
-        self.tries = tries.max(1);
+        self.tries = tries;
         self
     }
 
@@ -116,6 +129,7 @@ impl JobOptions {
         self
     }
 
+    /// The retries only. The queue and the rule for duplicates belong to a dispatch.
     pub(crate) fn to_bullmq(&self) -> bullmq::JobOptions {
         bullmq::JobOptions {
             attempts: Some(self.tries),
@@ -127,7 +141,8 @@ impl JobOptions {
     }
 }
 
-/// A job on its way to the queue, which awaiting pushes.
+/// A job on its way to the queue, from [`Job::dispatch`]. Awaiting it pushes the job, and says there what it fails with.
+#[derive(Debug)]
 #[must_use = "a job is dispatched only when the dispatch is awaited"]
 pub struct PendingDispatch<J> {
     job: J,
@@ -142,24 +157,36 @@ impl<J: Job> PendingDispatch<J> {
         self
     }
 
+    /// Replaces the job's rule for duplicates with [`JobOptions::debounce_for`].
     pub fn debounce_for(mut self, delay: impl Into<ExactDuration>) -> Self {
         self.options = self.options.debounce_for(delay);
         self
     }
 
+    /// Replaces the job's rule for duplicates with [`JobOptions::throttle_for`].
     pub fn throttle_for(mut self, delay: impl Into<ExactDuration>) -> Self {
         self.options = self.options.throttle_for(delay);
         self
     }
 
+    /// Replaces the job's rule for duplicates with [`JobOptions::unique`].
     pub fn unique(mut self) -> Self {
         self.options = self.options.unique();
         self
     }
 
-    async fn send(self) -> Result<()> {
-        let bullmq = laravel::resolve::<Bullmq>().await?;
-        let queue = bullmq.queue_of::<J>(self.options.queue)?;
+    async fn send(self) -> Result<(), Error> {
+        let bullmq = laravel::resolve::<Bullmq>()
+            .await
+            .map_err(|error| Error::Container(error.into()))?;
+        let (queue, job) = (self.options.queue, J::NAME);
+        if !bullmq.runs::<J>(queue) {
+            return Err(Error::UnknownJob { queue, job });
+        }
+        if self.options.tries == 0 {
+            return Err(Error::NoTries { queue, job });
+        }
+        let data = serde_json::to_value(&self.job).map_err(unserializable::<J>)?;
         let (replace, last, wait) = match self.options.duplicates {
             Duplicates::Run => (None, None, Duration::ZERO),
             Duplicates::Debounce(delay) => (Some(true), Some(true), delay),
@@ -178,19 +205,25 @@ impl<J: Job> PendingDispatch<J> {
             }),
             ..self.options.to_bullmq()
         };
-        queue
-            .await?
-            .add(J::NAME, &self.job)
-            .options(options)
-            .await?;
 
-        Ok(())
+        bullmq
+            .within(Operation::DispatchJob { queue, job }, async {
+                bullmq
+                    .queue(queue)
+                    .await?
+                    .add(job, data)
+                    .options(options)
+                    .await?;
+
+                Ok(())
+            })
+            .await
     }
 }
 
 impl<J: Job> IntoFuture for PendingDispatch<J> {
-    type Output = Result<()>;
-    type IntoFuture = BoxFuture<'static, Result<()>>;
+    type Output = Result<(), Error>;
+    type IntoFuture = BoxFuture<'static, Self::Output>;
 
     fn into_future(self) -> Self::IntoFuture {
         Box::pin(self.send())
@@ -198,31 +231,58 @@ impl<J: Job> IntoFuture for PendingDispatch<J> {
 }
 
 /// One run of a job.
+#[derive(Debug)]
 pub struct Attempt {
     job: bullmq::Job,
+    queue: &'static str,
     stopping: CancellationToken,
     released: Mutex<Option<Duration>>,
 }
 
 impl Attempt {
-    pub(crate) fn new(job: bullmq::Job, stopping: CancellationToken) -> Self {
+    pub(crate) fn new(job: bullmq::Job, queue: &'static str, stopping: CancellationToken) -> Self {
         Self {
             job,
+            queue,
             stopping,
             released: Mutex::default(),
         }
     }
 
+    /// The `BullMQ` job as the worker received it, for everything the attempt doesn't cover, such as when it was dispatched or how often it started. It's the counterpart of [`Bullmq::queue`].
+    ///
+    /// The worker holds the lock of the job and ends it, so use [`release`](Self::release) and the result of [`Job::handle`] to do that.
+    #[must_use]
+    pub fn job(&self) -> &bullmq::Job {
+        &self.job
+    }
+
+    /// The id that `BullMQ` gave the job when it was dispatched.
+    #[must_use]
     pub fn id(&self) -> &str {
         self.job.id()
     }
 
+    /// The name of the job, which is its [`Job::NAME`].
+    #[must_use]
+    pub fn name(&self) -> &str {
+        self.job.name()
+    }
+
+    /// The queue that the job came from.
+    #[must_use]
+    pub fn queue(&self) -> &str {
+        self.queue
+    }
+
     /// The number of this try, starting at 1. A run after a release keeps its number.
+    #[must_use]
     pub fn number(&self) -> u32 {
         self.job.attempts_made() + 1
     }
 
     /// Whether an error now fails the job for good.
+    #[must_use]
     pub fn is_last(&self) -> bool {
         self.number() >= self.job.opts().attempts.unwrap_or(1)
     }
@@ -232,12 +292,14 @@ impl Attempt {
         *self.released.lock().unwrap_or_else(PoisonError::into_inner) = Some(*delay.into());
     }
 
-    /// Resolves when the process shuts down. A long job waits for it at the points where it can resume, and releases itself to the next process.
+    /// Resolves when the process shuts down. A long job waits for it at the points where it can resume, and [releases](Self::release) itself to the next process.
     pub async fn stopping(&self) {
         self.stopping.cancelled().await;
     }
 
-    pub(crate) fn is_stopping(&self) -> bool {
+    /// Whether the process shuts down. A long job asks between its steps, and [releases](Self::release) itself to the next process when it is so.
+    #[must_use]
+    pub fn is_stopping(&self) -> bool {
         self.stopping.is_cancelled()
     }
 
