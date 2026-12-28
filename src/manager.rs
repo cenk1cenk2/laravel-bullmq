@@ -251,7 +251,6 @@ impl Bullmq {
     }
 
     /// Stops taking jobs and waits for the running ones, up to the configured time. The server calls it at shutdown.
-    #[doc(hidden)]
     pub async fn stop(&self) {
         self.stopping.cancel();
         #[cfg(feature = "metrics")]
