@@ -7,8 +7,10 @@ This is its own job API. It isn't a driver for Laravel's queue, so `queue:work`,
 ## Installation
 
 ```shell
-cargo add laravel-bullmq@3
+cargo add laravel-bullmq@4
 ```
+
+Version 4 requires `laravel-rust` 0.7.
 
 ## Define, register and dispatch a job
 
@@ -128,6 +130,28 @@ A dispatch fails with `Error::Timeout` when Redis takes longer than `QUEUE_REDIS
 ### The BullMQ job and queue
 
 `attempt.job()` is the BullMQ job of a run, and `Bullmq::queue` the BullMQ queue of a name. They are the way to what this crate doesn't cover, such as the time of the dispatch in `attempt.job().timestamp()`. `QUEUE_REDIS_TIMEOUT` doesn't limit what they do.
+
+## Testing
+
+Build the application in the test process with the same service provider as the server. Set `REDIS_URL` to a disposable Redis or Valkey and give each test its own `QUEUE_PREFIX`. Jobs run on the real queue.
+
+Without a server, call `app.tick("bullmq")` to start the workers. Wait for the job's effect before calling `Bullmq::stop`, because it waits only for jobs already running.
+
+```rust
+use laravel::foundation::ApplicationBuilder;
+use laravel_bullmq::Bullmq;
+
+async fn test_workers(application: ApplicationBuilder) -> laravel::Result<()> {
+    let app = application.create();
+    app.tick("bullmq").await?;
+    assert!(app.resolve::<Bullmq>().await.is_ready());
+
+    app.resolve::<Bullmq>().await.stop().await;
+    assert!(!app.resolve::<Bullmq>().await.is_ready());
+
+    Ok(())
+}
+```
 
 ## Duplicates
 
