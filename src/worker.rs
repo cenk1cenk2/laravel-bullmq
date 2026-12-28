@@ -7,7 +7,8 @@ use bullmq::worker::WorkerEvent;
 use bullmq::{Worker, WorkerOptions};
 use futures::FutureExt;
 use laravel_core::context::Internals;
-use tokio::time::{Instant, sleep, timeout, timeout_at};
+use tokio::sync::watch;
+use tokio::time::{Instant, sleep, sleep_until, timeout, timeout_at};
 
 #[cfg(feature = "metrics")]
 use crate::metrics;
@@ -23,6 +24,7 @@ impl Bullmq {
     ) -> Result<Worker, Error> {
         let context = manager::context()?;
         let (stopping, lock) = (self.stopping.clone(), limits.lock);
+        let drain = self.deadline.clone();
         #[cfg(feature = "metrics")]
         let metrics = self.metrics.clone();
         let handlers: Arc<HashMap<_, _>> = Arc::new(
@@ -34,6 +36,7 @@ impl Bullmq {
                 .collect(),
         );
         let processor = move |job: bullmq::Job, _| {
+            let mut drain = drain.subscribe();
             let run = handlers.get(job.name()).copied();
             // TODO: @cenk1cenk2 drop laravel-rust-core once laravel-rust can open a new context publicly
             let context = context.of_application();
@@ -47,7 +50,12 @@ impl Bullmq {
                     let error = Error::UnhandledJob { job };
                     return Err(bullmq::Error::ProcessingError(error.to_string()));
                 };
-                let Ok(Ok(deadline)) = timeout(lock / 3, renew(&job, lock)).await else {
+                let renewed = tokio::select! {
+                    biased;
+                    () = expired(&mut drain, Duration::ZERO) => return Err(release(&job, Duration::ZERO, &mut drain).await),
+                    result = timeout(lock / 3, renew(&job, lock)) => result,
+                };
+                let Ok(Ok(deadline)) = renewed else {
                     tracing::error!(
                         queue = name,
                         job = job.name(),
@@ -57,12 +65,17 @@ impl Bullmq {
                     return Err(bullmq::Error::Delayed);
                 };
                 if attempt.is_stopping() {
-                    return Err(release(&job, Duration::ZERO).await);
+                    return Err(release(&job, Duration::ZERO, &mut drain).await);
                 }
                 let work = async {
                     #[cfg(feature = "metrics")]
                     let started = Instant::now();
                     let result = tokio::select! {
+                        biased;
+                        () = expired(&mut drain, Duration::ZERO) => {
+                            attempt.release(Duration::ZERO);
+                            Some(Ok(()))
+                        }
                         result = AssertUnwindSafe(context.run_work(run(job.data().clone(), Arc::clone(&attempt)))).catch_unwind() => Some(result.unwrap_or_else(|_| Err(Error::Panicked.into()))),
                         () = lost(&job, lock, deadline) => None,
                     };
@@ -100,7 +113,7 @@ impl Bullmq {
                             Err(bullmq::Error::Delayed)
                         }
                         (Some(Ok(())), None) => Ok(serde_json::Value::Null),
-                        (Some(Ok(())), Some(wait)) => Err(release(&job, wait).await),
+                        (Some(Ok(())), Some(wait)) => Err(release(&job, wait, &mut drain).await),
                         (Some(Err(error)), _) => {
                             let error = format!("{error:#}");
                             tracing::error!(queue = name, job = job.name(), id = job.id(), attempt = attempt.number(), last = attempt.is_last(), %error, "The job failed.");
@@ -160,9 +173,34 @@ impl Outcome {
     }
 }
 
+async fn expired(drain: &mut watch::Receiver<Option<Instant>>, grace: Duration) {
+    let deadline = drain
+        .wait_for(Option::is_some)
+        .await
+        .ok()
+        .and_then(|value| *value);
+    if let Some(deadline) = deadline
+        && deadline + grace > Instant::now()
+    {
+        sleep_until(deadline + grace).await;
+    }
+}
+
 /// Puts the job back without using up a try. The stalled check recovers a job whose move failed.
-async fn release(job: &bullmq::Job, wait: Duration) -> bullmq::Error {
-    if let Err(error) = job.move_to_delayed(millis(now() + wait)).await {
+async fn release(
+    job: &bullmq::Job,
+    wait: Duration,
+    drain: &mut watch::Receiver<Option<Instant>>,
+) -> bullmq::Error {
+    let result = tokio::select! {
+        biased;
+        () = expired(drain, Duration::from_millis(250)) => {
+            tracing::error!(queue = job.queue_name(), job = job.name(), id = job.id(), "Timed out releasing the job.");
+            return bullmq::Error::Delayed;
+        }
+        result = job.move_to_delayed(millis(now() + wait)) => result,
+    };
+    if let Err(error) = result {
         tracing::error!(queue = job.queue_name(), job = job.name(), id = job.id(), %error, "Failed to release the job.");
     }
 

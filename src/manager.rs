@@ -13,8 +13,8 @@ use futures::future::{join_all, try_join_all};
 use laravel::container::Inject;
 use laravel::context::Context;
 use laravel_core::context::Internals;
-use tokio::sync::{Mutex, OnceCell};
-use tokio::time::timeout;
+use tokio::sync::{Mutex, OnceCell, watch};
+use tokio::time::{Instant, timeout, timeout_at};
 
 #[cfg(feature = "metrics")]
 use crate::metrics::Metrics;
@@ -35,6 +35,7 @@ pub struct Bullmq {
     ready: AtomicBool,
     stops: OnceCell<()>,
     pub(crate) stopping: CancellationToken,
+    pub(crate) deadline: watch::Sender<Option<Instant>>,
     #[cfg(feature = "metrics")]
     pub(crate) metrics: Metrics,
 }
@@ -59,6 +60,7 @@ impl Bullmq {
             ready: AtomicBool::new(false),
             stops: OnceCell::new(),
             stopping: CancellationToken::new(),
+            deadline: watch::Sender::new(None),
         })
     }
 
@@ -250,23 +252,38 @@ impl Bullmq {
         Ok(())
     }
 
-    /// Stops taking jobs and waits for the running ones, up to the configured time. The server calls it at shutdown.
+    /// Stops taking jobs and releases unfinished jobs at the drain deadline. The server calls it at shutdown.
     pub async fn stop(&self) {
         self.stopping.cancel();
         #[cfg(feature = "metrics")]
         self.metrics.forget_all();
-        let workers = std::mem::take(&mut self.running.lock().await.workers);
-        join_all(workers.iter().map(|(name, worker)| async move {
-            if let Err(error) = worker.close(millis(*self.config.drain_timeout)).await {
+        let mut running = self.running.lock().await;
+        let deadline = self
+            .deadline
+            .borrow()
+            .unwrap_or_else(|| Instant::now() + *self.config.drain_timeout);
+        self.deadline.send_replace(Some(deadline));
+        join_all(running.workers.iter().map(|(name, worker)| async move {
+            if let Err(error) = worker
+                .close(millis(deadline.saturating_duration_since(Instant::now())))
+                .await
+            {
                 tracing::error!(queue = name, %error, "Failed to close the worker.");
-            }
-            let running = worker.active_count().await;
-            if running > 0 {
-                tracing::error!(queue = name, running, "Stopped with jobs still running.");
             }
         }))
         .await;
-        tracing::info!(workers = workers.len(), "Stopped the workers.");
+        // BullMQ detaches processors. Each holds a receiver until it drops the job and hands it back.
+        if timeout_at(
+            deadline + Duration::from_millis(500),
+            self.deadline.closed(),
+        )
+        .await
+        .is_err()
+        {
+            tracing::error!("A processor did not stop in time.");
+        }
+        tracing::info!(workers = running.workers.len(), "Stopped the workers.");
+        running.workers.clear();
     }
 
     pub(crate) fn connection(&self) -> RedisConnectionOptions {

@@ -101,6 +101,8 @@ The application doesn't start with a mistake in its registration, such as a limi
 
 The server starts the workers and stops them at shutdown. `Bullmq::is_ready` says whether they started, for a readiness probe. When Redis can't be reached at the start, the server keeps running and tries again. `is_ready` doesn't notice when Redis goes away later.
 
+`Bullmq::stop` signals `attempt.stopping()` and gives running jobs `QUEUE_DRAIN_TIMEOUT` to finish. At the deadline it drops unfinished job futures and releases their jobs without using a try. Allow another 500 milliseconds for shutdown. If Redis doesn't accept the release, the next worker must recover the stalled job after its lock expires. Shutdown can't interrupt synchronous code or stop tasks a job spawned separately.
+
 `queues.at_start(job)` dispatches a job each time a process starts, unless an earlier one still waits or runs. It isn't once per deployment, and a start that got no answer from Redis repeats it, so the job has to be safe to repeat.
 
 Stop the old processes before you start a version that adds a job or changes a limit or schedule. When both run, the old one can fail the new job or write its old settings back.
@@ -206,7 +208,7 @@ cargo add laravel-bullmq --features metrics
 | Outcome | Meaning |
 | --- | --- |
 | `completed` | The job is done |
-| `released` | The job put itself back without using up a try |
+| `released` | The job put itself back or reached the drain deadline, without using up a try |
 | `retried` | An error or a panic, with tries left |
 | `failed` | An error or a panic on the last try |
 | `lost` | Stopped, because another process may own the job |

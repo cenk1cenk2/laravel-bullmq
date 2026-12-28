@@ -538,6 +538,130 @@ async fn a_long_job_finishes_in_the_next_process_after_a_shutdown() {
     stop(&apps[1]).await;
 }
 
+#[tokio::test]
+async fn stop_drops_the_job_before_its_keys_are_deleted() {
+    static RESUME: Notify = Notify::const_new();
+
+    #[derive(Serialize, Deserialize)]
+    struct Held(String);
+
+    struct Guard;
+
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            log("drop-before-delete", "dropped", 0);
+        }
+    }
+
+    impl Job for Held {
+        const NAME: &'static str = "held";
+
+        async fn handle(self, _: &Attempt) -> laravel::Result<()> {
+            let _guard = Guard;
+            log(&self.0, "started", 0);
+            RESUME.notified().await;
+            Beat { test: self.0 }.dispatch().await?;
+            Ok(())
+        }
+    }
+
+    let test = "drop-before-delete";
+    let mut entries = listen(test);
+    let url = redis();
+    let settings = [("REDIS_URL", url.as_str()), ("QUEUE_DRAIN_TIMEOUT", "0s")];
+    let app = application_with(&settings, test, |queues| {
+        queues.job::<Held>().job::<Beat>();
+    });
+    let mut connection = redis::Client::open(url)
+        .unwrap()
+        .get_multiplexed_async_connection()
+        .await
+        .unwrap();
+    let pattern = format!("{test}-{}:*", std::process::id());
+    start(&app).await;
+    app.scope(async || Held(test.into()).dispatch().await.unwrap())
+        .await;
+    expect(&mut entries, "started").await;
+    stop(&app).await;
+    let dropped = entries.try_recv();
+    let keys: Vec<String> = connection.keys(&pattern).await.unwrap();
+    let _: usize = connection.del(keys).await.unwrap();
+    RESUME.notify_one();
+    if dropped.is_err() {
+        expect(&mut entries, "dropped").await;
+    }
+    let remaining: Vec<String> = connection.keys(&pattern).await.unwrap();
+    assert!(remaining.is_empty(), "{remaining:?}");
+    assert_eq!(dropped.unwrap().0, "dropped");
+}
+
+#[tokio::test]
+async fn a_hung_release_does_not_hold_up_shutdown() {
+    let test = "hung-release";
+    let mut entries = listen(test);
+    let hangs = Arc::new(AtomicBool::new(false));
+    let url = proxy(Fault::Hang {
+        text: "",
+        hangs: Arc::clone(&hangs),
+        pause: Fault::FOREVER,
+    })
+    .await;
+    let settings = [("REDIS_URL", url.as_str()), ("QUEUE_DRAIN_TIMEOUT", "0s")];
+    let app = application_with(&settings, test, |queues| {
+        queues.job::<Beat>();
+    });
+    start(&app).await;
+    app.scope(async || Beat { test: test.into() }.dispatch().await.unwrap())
+        .await;
+    expect(&mut entries, "beat").await;
+    hangs.store(true, Ordering::SeqCst);
+    timeout(Duration::from_secs(1), stop(&app)).await.unwrap();
+    assert!(entries.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn the_drain_deadline_leaves_the_last_try_for_the_next_worker() {
+    #[derive(Serialize, Deserialize)]
+    struct Held {}
+
+    impl Job for Held {
+        const NAME: &'static str = "held";
+
+        async fn handle(self, attempt: &Attempt) -> laravel::Result<()> {
+            log(
+                "deadline",
+                attempt.job().attempts_started().to_string(),
+                attempt.number(),
+            );
+            if attempt.job().attempts_started() < 3 {
+                std::future::pending::<()>().await;
+            }
+            attempt.stopping().await;
+            Ok(())
+        }
+    }
+
+    let test = "deadline";
+    let mut entries = listen(test);
+    let url = redis();
+    for (run, drain) in [(1, "0s"), (2, "0s"), (3, "2s")] {
+        let settings = [("REDIS_URL", url.as_str()), ("QUEUE_DRAIN_TIMEOUT", drain)];
+        let app = application_with(&settings, test, |queues| {
+            queues.job::<Held>();
+        });
+        start(&app).await;
+        if run == 1 {
+            app.scope(async || Held {}.dispatch().await.unwrap()).await;
+        }
+        let (starts, number, _) = next(&mut entries).await;
+        assert_eq!((starts, number), (run.to_string(), 1));
+        stop(&app).await;
+        if run == 3 {
+            assert_eq!(counts(&app, "default").await, [1, 0, 0, 0]);
+        }
+    }
+}
+
 #[test]
 fn another_process_finishes_the_job_of_a_crashed_one() {
     let test = "crash";
