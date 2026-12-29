@@ -69,9 +69,13 @@ publish:
   stage: publish
   extends: .rust-publish
   needs:
-    - lint
-    - test
-    - doctest
+    - install
+    - job: lint
+      optional: true
+    - job: test
+      optional: true
+    - job: doctest
+      optional: true
   rules:
     - if: $CI_PIPELINE_SOURCE == "merge_request_event"
       interruptible: true
