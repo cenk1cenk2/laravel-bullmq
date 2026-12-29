@@ -203,6 +203,7 @@ fn due(job: &bullmq::Job) -> u64 {
 
 #[cfg(test)]
 mod tests {
+    use bullmq::worker::CancellationToken;
     use bullmq::{FlowJob, FlowProducer};
     use laravel::Application;
     use laravel::config::Env;
@@ -218,7 +219,7 @@ mod tests {
     use url::Url;
 
     use super::*;
-    use crate::{Attempt, Bullmq, Job, JobOptions, Repeat};
+    use crate::{Attempt, Bullmq, Job, JobOptions, QueueOptions, Repeat};
 
     fn redis() -> String {
         std::env::var("REDIS_URL").unwrap_or_else(|_| "redis://127.0.0.1:6379".to_owned())
@@ -321,8 +322,8 @@ mod tests {
         }
         prioritized.add("job", json!({})).priority(1).await.unwrap();
         let take = async |name| {
-            let worker =
-                app.scope(async || bullmq.worker(name, &crate::QueueOptions::default()).await);
+            let (options, replaced) = (QueueOptions::default(), CancellationToken::new());
+            let worker = app.scope(async || bullmq.worker(name, &options, replaced).await);
             let worker = worker.await.unwrap();
             worker.get_next_job("token").await.unwrap().unwrap()
         };
@@ -479,6 +480,7 @@ mod tests {
         Panics,
         Releases,
         Hangs,
+        WaitsForChild,
     }
 
     impl Job for Fate {
@@ -491,6 +493,11 @@ mod tests {
                 Self::Fails => return Err(laravel::Error::msg("it fails")),
                 Self::Panics => panic!("it panics"),
                 Self::Releases => attempt.release(1.hours()),
+                Self::WaitsForChild if attempt.job().attempts_started() == 1 => {
+                    attempt.after(Self::Completes.dispatch()).await?;
+                    attempt.complete_with("too early")?;
+                }
+                Self::WaitsForChild => {}
                 Self::Hangs => sleep(Duration::from_secs(60)).await,
                 Self::Completes => sleep(Duration::from_millis(60)).await,
             }
@@ -553,22 +560,23 @@ mod tests {
                 Fate::Panics,
                 Fate::Releases,
                 Fate::Hangs,
+                Fate::WaitsForChild,
             ] {
                 fate.dispatch().await.unwrap();
             }
         })
         .await;
-        reach([1, 1, 2, 2, 0]).await;
+        reach([3, 2, 2, 2, 0]).await;
         let redis = redis::Client::open(url).unwrap();
         let mut redis = redis.get_multiplexed_async_connection().await.unwrap();
         let queue = bullmq.queue("fates").await.unwrap();
         let hanging = queue.get_active(0, 0).await.unwrap().remove(0);
         let lock = format!("{}:lock", queue.keys().job_key(hanging.id()));
         let () = redis.set(lock, "another-worker").await.unwrap();
-        reach([1, 1, 2, 2, 1]).await;
+        reach([3, 2, 2, 2, 1]).await;
 
         let (count, seconds) = duration();
-        assert_eq!(count, 7);
+        assert_eq!(count, 10);
         assert!((0.06..60.0).contains(&seconds), "{seconds}");
         let mut registry = Registry::default();
         bullmq.register_metrics(&mut registry);
@@ -576,7 +584,7 @@ mod tests {
         prometheus_text::encode(&mut text, &registry).unwrap();
         for sample in [
             "laravel_bullmq_job_attempts_total{queue=\"fates\",job_name=\"fate\",outcome=\"lost\"} 1",
-            "laravel_bullmq_job_attempt_duration_seconds_count{queue=\"fates\",job_name=\"fate\"} 7",
+            "laravel_bullmq_job_attempt_duration_seconds_count{queue=\"fates\",job_name=\"fate\"} 10",
         ] {
             assert!(text.lines().any(|line| line == sample), "{sample}\n{text}");
         }

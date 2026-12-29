@@ -1,8 +1,8 @@
-use laravel::Result;
 use laravel_core::foundation::telemetry::{QUEUE_TARGET, end_now, fail};
 use tracing::field::Empty;
 use tracing::{Instrument, Span};
 
+use crate::job::End;
 use crate::worker::Outcome;
 use crate::{Attempt, Error};
 
@@ -41,12 +41,12 @@ pub(crate) async fn traced<T>(span: Span, work: impl Future<Output = T>) -> T {
 }
 
 /// Records on the active span how the attempt ended.
-pub(crate) fn end(outcome: Outcome, result: Option<&Result<()>>) {
+pub(crate) fn end(outcome: Outcome, end: &End) {
     let span = Span::current();
     span.record("outcome", <&str>::from(outcome));
-    match result {
-        Some(Ok(())) => {}
-        Some(Err(error)) => fail(&span, error),
-        None => fail(&span, &laravel::Error::from(Error::LockLost)),
+    match end {
+        End::Complete(_) | End::Wait | End::Release(_) => {}
+        End::Retry(error) | End::Fail(error) => fail(&span, error),
+        End::Lost => fail(&span, &laravel::Error::from(Error::LockLost)),
     }
 }

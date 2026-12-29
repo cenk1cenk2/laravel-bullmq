@@ -1,12 +1,14 @@
 #![doc = include_str!("../README.md")]
 
 mod config;
+mod connection;
 mod error;
 mod job;
 mod manager;
 #[cfg(feature = "metrics")]
 mod metrics;
 mod queues;
+mod stored;
 #[cfg(feature = "opentelemetry")]
 mod trace;
 mod worker;
@@ -20,14 +22,16 @@ pub use croner;
 use laravel::config::Env;
 use laravel::container::{CallbackResult, Container, Inject, Registrar};
 use laravel::foundation::Host;
+use laravel::time::Timestamp;
 #[cfg(feature = "metrics")]
 pub use prometheus_client;
 
 pub use crate::config::Config;
 pub use crate::error::{Error, Operation, QueueLimit};
-pub use crate::job::{Attempt, Job, JobOptions, PendingDispatch};
-pub use crate::manager::Bullmq;
-pub use crate::queues::{QueueOptions, Queues, Repeat, Schedule};
+pub use crate::job::{Attempt, Job, JobOptions, PendingDispatch, bulk};
+pub use crate::manager::{Bullmq, QueueSizes};
+pub use crate::queues::{PendingSchedule, QueueOptions, Queues, Repeat, Schedule};
+pub use crate::stored::JobState;
 
 /// Runs the application's jobs inside its server process. It takes the function that registers the jobs, queues and schedules, which returns `()` or a [`laravel::Result<()>`](laravel::Result).
 ///
@@ -111,6 +115,10 @@ fn now() -> Duration {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
+}
+
+fn since_epoch(time: Timestamp) -> Duration {
+    Duration::from_millis(u64::try_from(time.as_millisecond()).unwrap_or_default())
 }
 
 fn millis(duration: Duration) -> u64 {
