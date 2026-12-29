@@ -12,11 +12,13 @@ use laravel::config::Env;
 use laravel::time::ToSpan;
 use laravel_bullmq::bullmq;
 use laravel_bullmq::bullmq::job_scheduler::RepeatOptions;
+use laravel_bullmq::bullmq::types::{BackoffStrategy, KeepJobs, RemoveOnFinish};
 use laravel_bullmq::chrono_tz::Tz;
 use laravel_bullmq::croner::Cron;
 use laravel_bullmq::croner::errors::CronError;
 use laravel_bullmq::{
-    Attempt, Bullmq, Error, Job, JobOptions, Operation, QueueLimit, Queues, Repeat, ServiceProvider,
+    Attempt, Bullmq, Error, Job, JobOptions, Operation, PendingDispatch, QueueLimit, Queues,
+    Repeat, ServiceProvider,
 };
 use redis::AsyncCommands;
 use redis::acl::Rule;
@@ -1641,6 +1643,21 @@ async fn concurrent_starts_make_one_worker_which_a_stop_ends() {
     assert!(entries.try_recv().is_err());
 }
 
+/// JSON has no map with keys like these.
+#[derive(Default, Serialize, Deserialize)]
+struct Unstorable(HashMap<(u8, u8), u8>);
+
+impl Job for Unstorable {
+    const NAME: &'static str = "unstorable";
+    #[expect(
+        clippy::unused_async_trait_impl,
+        reason = "this job has nothing to await"
+    )]
+    async fn handle(self, _: &Attempt) -> laravel::Result<()> {
+        Ok(())
+    }
+}
+
 #[tokio::test]
 async fn a_wrong_registration_stops_the_application_and_says_what_is_wrong() {
     #[derive(Serialize, Deserialize)]
@@ -1651,21 +1668,6 @@ async fn a_wrong_registration_stops_the_application_and_says_what_is_wrong() {
         fn options() -> JobOptions {
             JobOptions::new().tries(0)
         }
-        #[expect(
-            clippy::unused_async_trait_impl,
-            reason = "this job has nothing to await"
-        )]
-        async fn handle(self, _: &Attempt) -> laravel::Result<()> {
-            Ok(())
-        }
-    }
-
-    /// JSON has no map with keys like these.
-    #[derive(Default, Serialize, Deserialize)]
-    struct Unstorable(HashMap<(u8, u8), u8>);
-
-    impl Job for Unstorable {
-        const NAME: &'static str = "unstorable";
         #[expect(
             clippy::unused_async_trait_impl,
             reason = "this job has nothing to await"
@@ -2133,6 +2135,465 @@ async fn a_dispatch_says_what_it_fails_with() {
         assert!(
             matches!(unknown, Error::UnknownQueue("boards")),
             "{unknown:?}"
+        );
+    })
+    .await;
+}
+
+/// The work of a job in a flow, which logs when it starts and ends, and what its ignored children failed with.
+#[derive(Serialize, Deserialize)]
+struct Step {
+    test: String,
+    name: String,
+    ms: u64,
+    fails: bool,
+}
+
+impl Step {
+    async fn run(self, attempt: &Attempt) -> laravel::Result<()> {
+        log(&self.test, format!("start {}", self.name), attempt.number());
+        for failure in attempt
+            .job()
+            .get_ignored_children_failures()
+            .await?
+            .values()
+        {
+            log(&self.test, format!("ignored {failure}"), 0);
+        }
+        sleep(Duration::from_millis(self.ms)).await;
+        if self.fails {
+            return Err(laravel::Error::msg(format!("{} is down", self.name)));
+        }
+        log(&self.test, format!("end {}", self.name), attempt.number());
+        Ok(())
+    }
+}
+
+fn step(test: &str, name: &str) -> Step {
+    Step {
+        test: test.into(),
+        name: name.into(),
+        ms: 0,
+        fails: false,
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct Top(Step);
+
+impl Job for Top {
+    const NAME: &'static str = "top";
+    fn options() -> JobOptions {
+        JobOptions::new().queue("top")
+    }
+    async fn handle(self, attempt: &Attempt) -> laravel::Result<()> {
+        self.0.run(attempt).await
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct Middle(Step);
+
+impl Job for Middle {
+    const NAME: &'static str = "middle";
+    fn options() -> JobOptions {
+        JobOptions::new().queue("middle").tries(3)
+    }
+    async fn handle(self, attempt: &Attempt) -> laravel::Result<()> {
+        self.0.run(attempt).await
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct Leaf(Step);
+
+impl Job for Leaf {
+    const NAME: &'static str = "leaf";
+    fn options() -> JobOptions {
+        JobOptions::new()
+            .queue("leaves")
+            .tries(2)
+            .exponential_backoff(100.milliseconds())
+    }
+    async fn handle(self, attempt: &Attempt) -> laravel::Result<()> {
+        self.0.run(attempt).await
+    }
+}
+
+fn flows(queues: &mut Queues) {
+    queues.job::<Top>().job::<Middle>().job::<Leaf>();
+    queues.queue("leaves").concurrency(5);
+}
+
+#[tokio::test]
+async fn a_flow_runs_every_child_before_its_parent() {
+    let test = "flow-order";
+    let mut entries = listen(test);
+    let app = application(test, flows);
+    start(&app).await;
+    let leaf = |name| {
+        Leaf(Step {
+            ms: 200,
+            ..step(test, name)
+        })
+        .dispatch()
+    };
+    app.scope(async || {
+        Top(step(test, "top"))
+            .dispatch()
+            .after(
+                Middle(step(test, "middle"))
+                    .dispatch()
+                    .after(leaf("a"))
+                    .after(leaf("b")),
+            )
+            .after(leaf("c"))
+            .await
+            .unwrap();
+    })
+    .await;
+    let mut seen = Vec::new();
+    for _ in 0..10 {
+        seen.push(next(&mut entries).await.0);
+    }
+    let at = |what: String| seen.iter().position(|entry| *entry == what).unwrap();
+    for (child, parent) in [
+        ("a", "middle"),
+        ("b", "middle"),
+        ("middle", "top"),
+        ("c", "top"),
+    ] {
+        assert!(
+            at(format!("end {child}")) < at(format!("start {parent}")),
+            "{seen:?}"
+        );
+    }
+    assert!(
+        at("start a".into()) < at("end b".into()) && at("start b".into()) < at("end a".into()),
+        "{seen:?}"
+    );
+    stop(&app).await;
+}
+
+#[tokio::test]
+async fn a_child_that_fails_for_good_fails_its_parents_without_running_them() {
+    let test = "flow-failure";
+    let mut entries = listen(test);
+    let app = application(test, flows);
+    start(&app).await;
+    app.scope(async || {
+        let bad = Leaf(Step {
+            fails: true,
+            ..step(test, "bad")
+        });
+        let slow = Leaf(Step {
+            ms: 600,
+            ..step(test, "slow")
+        });
+        Top(step(test, "top"))
+            .dispatch()
+            .after(
+                Middle(step(test, "middle"))
+                    .dispatch()
+                    .after(bad.dispatch()),
+            )
+            .after(slow.dispatch())
+            .await
+            .unwrap();
+    })
+    .await;
+    settle(&app, "top", [0, 1, 0, 0]).await;
+    settle(&app, "middle", [0, 1, 0, 0]).await;
+    settle(&app, "leaves", [1, 1, 0, 0]).await;
+    for queue in ["top", "middle"] {
+        let queue = app.resolve::<Bullmq>().await.queue(queue).await.unwrap();
+        let failed = queue.get_failed(0, 0).await.unwrap();
+        let reason = failed[0].failed_reason();
+        assert!(
+            reason.starts_with("child ") && reason.ends_with(" failed"),
+            "{reason}"
+        );
+    }
+    let mut seen = Vec::new();
+    while let Ok(entry) = entries.try_recv() {
+        seen.push(entry.0);
+    }
+    seen.sort();
+    assert_eq!(seen, ["end slow", "start bad", "start bad", "start slow"]);
+    stop(&app).await;
+}
+
+#[tokio::test]
+async fn an_ignored_child_that_fails_for_good_lets_its_parent_run() {
+    let test = "flow-ignored";
+    let mut entries = listen(test);
+    let app = application(test, flows);
+    start(&app).await;
+    app.scope(async || {
+        let bad = Leaf(Step {
+            fails: true,
+            ..step(test, "bad")
+        });
+        Top(step(test, "top"))
+            .dispatch()
+            .after_any(bad.dispatch())
+            .after(Leaf(step(test, "good")).dispatch())
+            .await
+            .unwrap();
+    })
+    .await;
+    let mut seen = Vec::new();
+    for _ in 0..7 {
+        seen.push(next(&mut entries).await.0);
+    }
+    assert_eq!(
+        seen[4..],
+        ["start top", "ignored bad is down", "end top"],
+        "{seen:?}"
+    );
+    stop(&app).await;
+}
+
+#[tokio::test]
+async fn each_job_of_a_flow_is_stored_with_its_own_retries_and_the_configured_retention() {
+    let test = "flow-options";
+    let url = redis();
+    let settings = [
+        ("REDIS_URL", url.as_str()),
+        ("QUEUE_RETENTION_COMPLETED", "2h"),
+        ("QUEUE_RETENTION_FAILED", "3h"),
+    ];
+    let app = application_with(&settings, test, flows);
+    app.scope(async || {
+        Top(step(test, "top"))
+            .dispatch()
+            .after(
+                Middle(step(test, "middle"))
+                    .dispatch()
+                    .after(Leaf(step(test, "leaf")).dispatch()),
+            )
+            .await
+            .unwrap();
+        let bullmq = laravel::resolve::<Bullmq>().await.unwrap();
+        let top = bullmq.queue("top").await.unwrap();
+        let middle = bullmq.queue("middle").await.unwrap();
+        let leaves = bullmq.queue("leaves").await.unwrap();
+        let jobs = [
+            (top.get_waiting_children(0, -1).await.unwrap(), 1),
+            (middle.get_waiting_children(0, -1).await.unwrap(), 3),
+            (leaves.get_waiting(0, -1).await.unwrap(), 2),
+        ];
+        for (jobs, tries) in &jobs {
+            let options = jobs[0].opts();
+            assert_eq!(options.attempts, Some(*tries));
+            assert!(
+                matches!(
+                    (&options.remove_on_complete, &options.remove_on_fail),
+                    (
+                        Some(RemoveOnFinish::Options(KeepJobs {
+                            age: Some(7200),
+                            ..
+                        })),
+                        Some(RemoveOnFinish::Options(KeepJobs {
+                            age: Some(10800),
+                            ..
+                        }))
+                    )
+                ),
+                "{options:?}"
+            );
+        }
+        assert!(jobs[0].0[0].opts().backoff.is_none());
+        assert!(matches!(
+            jobs[2].0[0].opts().backoff,
+            Some(BackoffStrategy::Exponential(100))
+        ));
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_flow_with_a_job_that_a_dispatch_refuses_stores_nothing() {
+    static TRIES: AtomicU32 = AtomicU32::new(1);
+
+    #[derive(Serialize, Deserialize)]
+    struct Untried {}
+
+    impl Job for Untried {
+        const NAME: &'static str = "untried";
+        fn options() -> JobOptions {
+            JobOptions::new().tries(TRIES.load(Ordering::SeqCst))
+        }
+        #[expect(
+            clippy::unused_async_trait_impl,
+            reason = "this job has nothing to await"
+        )]
+        async fn handle(self, _: &Attempt) -> laravel::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn around<J: Job>(test: &str, child: PendingDispatch<J>) -> PendingDispatch<Top> {
+        Top(step(test, "top"))
+            .dispatch()
+            .after(Leaf(step(test, "sibling")).dispatch())
+            .after(Middle(step(test, "middle")).dispatch().after(child))
+    }
+
+    let test = "flow-refused";
+    let app = application(test, |queues| {
+        flows(queues);
+        queues.job::<Untried>().job::<Unstorable>();
+    });
+    app.resolve::<Bullmq>().await;
+    TRIES.store(0, Ordering::SeqCst);
+    let mut connection = redis::Client::open(redis())
+        .unwrap()
+        .get_multiplexed_async_connection()
+        .await
+        .unwrap();
+    let pattern = format!("{test}-{}:*", std::process::id());
+    app.scope(async || {
+        let unknown = around(test, Impostor {}.dispatch()).await.unwrap_err();
+        assert!(
+            matches!(
+                unknown,
+                Error::UnknownJob {
+                    queue: "cards",
+                    job: "render"
+                }
+            ),
+            "{unknown:?}"
+        );
+        let untried = around(test, Untried {}.dispatch()).await.unwrap_err();
+        assert!(
+            matches!(
+                untried,
+                Error::NoTries {
+                    queue: "default",
+                    job: "untried"
+                }
+            ),
+            "{untried:?}"
+        );
+        let unstorable = Unstorable([((1, 2), 3)].into()).dispatch();
+        let unstorable = around(test, unstorable).await.unwrap_err();
+        assert!(
+            matches!(
+                unstorable,
+                Error::UnserializableJob {
+                    queue: "default",
+                    job: "unstorable",
+                    ..
+                }
+            ),
+            "{unstorable:?}"
+        );
+        let keys: Vec<String> = connection.keys(&pattern).await.unwrap();
+        assert!(keys.is_empty(), "{keys:?}");
+
+        around(test, Leaf(step(test, "leaf")).dispatch())
+            .await
+            .unwrap();
+        let keys: Vec<String> = connection.keys(&pattern).await.unwrap();
+        assert_ne!(keys, Vec::<String>::new());
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_flow_drops_no_duplicate_and_only_a_delay_holds_its_jobs_back() {
+    let test = "flow-duplicates";
+    let mut entries = listen(test);
+    let app = application(test, |queues| {
+        flows(queues);
+        queues.job::<Render>();
+    });
+    start(&app).await;
+    let began = Instant::now();
+    app.scope(async || {
+        for _ in 0..2 {
+            // `Render` debounces in its own options.
+            Top(step(test, "top"))
+                .dispatch()
+                .throttle_for(5.seconds())
+                .after(Leaf(step(test, "leaf")).dispatch().unique())
+                .after(render(test, 1, 1).dispatch())
+                .await
+                .unwrap();
+        }
+    })
+    .await;
+    let rendered = loop {
+        let entry = next(&mut entries).await;
+        if entry.0 == "start 1" {
+            break entry.2;
+        }
+    };
+    assert!(rendered - began < Duration::from_millis(400));
+    for queue in ["top", "leaves", "cards"] {
+        settle(&app, queue, [2, 0, 0, 0]).await;
+    }
+    assert!(began.elapsed() < Duration::from_secs(4));
+    while entries.try_recv().is_ok() {}
+
+    let began = Instant::now();
+    app.scope(async || {
+        Top(step(test, "parent"))
+            .dispatch()
+            .delay(800.milliseconds())
+            .after(
+                Leaf(step(test, "child"))
+                    .dispatch()
+                    .delay(800.milliseconds()),
+            )
+            .await
+            .unwrap();
+    })
+    .await;
+    let started = next(&mut entries).await;
+    assert_eq!(started.0, "start child");
+    assert!(started.2 - began >= Duration::from_millis(780));
+    let ended = next(&mut entries).await;
+    assert_eq!(ended.0, "end child");
+    let parent = next(&mut entries).await;
+    assert_eq!(parent.0, "start parent");
+    assert!(parent.2 - ended.2 >= Duration::from_millis(780));
+    expect(&mut entries, "end parent").await;
+    stop(&app).await;
+}
+
+#[tokio::test]
+async fn a_flow_gives_up_when_redis_hangs() {
+    let test = "flow-hang";
+    let url = proxy(Fault::Hang {
+        text: "",
+        hangs: Arc::new(AtomicBool::new(true)),
+        pause: Duration::from_secs(2),
+    })
+    .await;
+    let settings = [("REDIS_URL", url.as_str()), ("QUEUE_REDIS_TIMEOUT", "1s")];
+    let app = application_with(&settings, test, flows);
+    app.scope(async || {
+        let flow = Top(step(test, "top"))
+            .dispatch()
+            .after(Leaf(step(test, "leaf")).dispatch());
+        let error = timeout(Duration::from_millis(1800), flow)
+            .await
+            .expect("the limit of the settings holds")
+            .unwrap_err();
+        assert!(
+            matches!(
+                error,
+                Error::Timeout {
+                    operation: Operation::DispatchJob {
+                        queue: "top",
+                        job: "top"
+                    },
+                    ..
+                }
+            ),
+            "{error:?}"
         );
     })
     .await;

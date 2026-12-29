@@ -2,7 +2,7 @@
 
 Jobs for [Laravel Rust](https://crates.io/crates/laravel-rust) applications that run on [BullMQ](https://crates.io/crates/bullmq-official). Defining and dispatching a job reads like Laravel. BullMQ does the queueing, so jobs get duplicate handling per dispatch, limits across processes and schedules with a time zone. The workers run inside the server process.
 
-This is its own job API. It isn't a driver for Laravel's queue, so `queue:work`, job middleware, chains, batches and `Queue::fake` don't apply to these jobs.
+This is its own job API. It isn't a driver for Laravel's queue, so `queue:work`, job middleware, Laravel's chains and batches and `Queue::fake` don't apply to these jobs. A job can [wait for child jobs](#parent-and-child-jobs) instead.
 
 ## Installation
 
@@ -127,7 +127,7 @@ async fn remind(job: impl Job) -> anyhow::Result<()> {
 }
 ```
 
-A dispatch fails with `Error::Timeout` when Redis takes longer than `QUEUE_REDIS_TIMEOUT`, so a request that dispatches a job doesn't hang. **The job may still have been stored**, because only the answer is missing. Dispatching it again can run it twice, unless a rule for duplicates drops one.
+A dispatch fails with `Error::Timeout` when Redis takes longer than `QUEUE_REDIS_TIMEOUT`, so a request that dispatches a job doesn't hang. **The job may still have been stored**, because only the answer is missing. Dispatching it again can run it twice, unless a rule for duplicates drops one. A job with [child jobs](#parent-and-child-jobs) is one dispatch, so then either all of them were stored or none.
 
 ### The BullMQ job and queue
 
@@ -168,6 +168,67 @@ Dispatches of one job with the same `deduplication_id` are duplicates. The job's
 `debounce_for` only replaces a job that is held back by its delay. A job that is due but waits for a free worker or the rate limit stays, and drops its duplicates.
 
 With a delay of zero, both `debounce_for` and `throttle_for` run one job at a time, and then once more with the latest duplicate. They still differ for a job that waits for its next run after an error or a release: `debounce_for` replaces it, and `throttle_for` keeps it and drops the duplicate.
+
+## Parent and child jobs
+
+A job can wait for other jobs. `after` adds a child that has to succeed, and `after_any` one that may fail. Call them once per child, and give a child its own children to run them first. The children of one job don't wait for each other, and each goes to the queue of its options.
+
+```rust
+use laravel_bullmq::{Attempt, Job, JobOptions};
+use serde::{Deserialize, Serialize};
+
+#[derive(Serialize, Deserialize)]
+struct DeliverJob {
+    url: String,
+}
+
+impl Job for DeliverJob {
+    const NAME: &'static str = "deliver";
+
+    fn options() -> JobOptions {
+        JobOptions::new().tries(5)
+    }
+
+    async fn handle(self, _: &Attempt) -> laravel::Result<()> {
+        tracing::info!(url = self.url, "Delivered.");
+
+        Ok(())
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct SummaryJob {}
+
+impl Job for SummaryJob {
+    const NAME: &'static str = "summary";
+
+    async fn handle(self, attempt: &Attempt) -> laravel::Result<()> {
+        let failed = attempt.job().get_ignored_children_failures().await?;
+        tracing::info!(failed = failed.len(), "Finished the deliveries.");
+
+        Ok(())
+    }
+}
+
+async fn deliver(urls: Vec<String>) -> laravel::Result<()> {
+    urls.into_iter()
+        .fold(SummaryJob {}.dispatch(), |summary, url| {
+            summary.after_any(DeliverJob { url }.dispatch())
+        })
+        .await?;
+
+    Ok(())
+}
+```
+
+The job and its children are a flow, which behaves like this:
+
+- It's stored in one step. A job that isn't registered, has no try or can't be stored as JSON refuses the whole flow, so nothing is stored.
+- Each job keeps its own queue, tries, backoff and the retention of the settings.
+- It compares no duplicates, so every job in it runs. `debounce_for`, `throttle_for` and `unique` don't apply, also when they're set on the dispatch.
+- Only `delay` holds a job back. For a job with children it counts from the end of the last one.
+- When a child of `after` fails for good, BullMQ fails its parent without running it, and so on up to the top. The other children still run. Such a parent has no log line, attempt metric or span from this crate.
+- A job reads what its `after_any` children failed with from `attempt.job().get_ignored_children_failures()`, a map from the child's key to the error. The ids are random, so put into the error what the parent needs to know about the child.
 
 ## Where it differs from Laravel's queue
 
