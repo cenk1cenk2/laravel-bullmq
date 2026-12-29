@@ -11,7 +11,7 @@ include:
     file: /references/workflow.gitlab-ci.yml
 
   - project: devops/pipelines
-    ref: rust@1.1.2
+    ref: rust@2.0.0
     file:
       - /rust/install.gitlab-ci.yml
       - /rust/lint.gitlab-ci.yml
