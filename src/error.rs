@@ -197,7 +197,7 @@ pub enum Operation {
         /// The id of the schedule.
         schedule: String,
     },
-    /// Dispatching a job, which may still have been stored.
+    /// Dispatching a job, with its children if it has any, which may still have been stored.
     #[strum(to_string = "dispatch the job `{job}` on the queue `{queue}`")]
     DispatchJob {
         /// The name of the queue.
