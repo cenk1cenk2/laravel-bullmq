@@ -9,10 +9,11 @@ use bullmq::types::JobState;
 use chrono_tz::Tz;
 use croner::Cron;
 use futures::future::BoxFuture;
-use laravel::time::ExactDuration;
+use laravel::time::{ExactDuration, Timestamp};
+use redis::AsyncCommands;
 use serde_json::{Value, json};
 
-use crate::{Attempt, Bullmq, Error, Job, Operation, QueueLimit, millis, now};
+use crate::{Attempt, Bullmq, Error, Job, Operation, QueueLimit, millis, now, since_epoch};
 
 type Run = fn(Value, Arc<Attempt>) -> BoxFuture<'static, laravel::Result<()>>;
 type Dispatch = fn(Value) -> BoxFuture<'static, Result<(), Error>>;
@@ -77,18 +78,11 @@ impl Queues {
     ///
     /// The application doesn't start with two schedules of the same id on one queue ([`Error::DuplicateSchedule`]), with a rhythm that never comes ([`Error::ZeroInterval`] and [`Error::UnreachableCron`]), or with a job that can't be stored ([`Error::UnserializableJob`]).
     pub fn schedule<J: Job>(&mut self, id: impl Display, job: J, repeat: Repeat) -> &mut Schedule {
-        let options = J::options();
         let data = self.data(job);
 
-        self.job::<J>().schedules.push_mut(Schedule {
-            id: id.to_string(),
-            queue: options.queue,
-            job: J::NAME,
-            data,
-            options: options.to_bullmq(),
-            repeat,
-            enabled: true,
-        })
+        self.job::<J>()
+            .schedules
+            .push_mut(Schedule::new::<J>(id, data, repeat))
     }
 
     /// Registers the job, and dispatches it as [`JobOptions::unique`](crate::JobOptions::unique) each time a process starts. It's dropped while an earlier one still waits or runs, and a start that got no answer from Redis repeats it.
@@ -145,6 +139,11 @@ pub(crate) fn unserializable<J: Job>(source: serde_json::Error) -> Error {
     }
 }
 
+/// The id that `BullMQ` gives the run of a schedule at this time.
+fn run_id(schedule: &str, next: u64) -> String {
+    format!("repeat:{schedule}:{next}")
+}
+
 fn read<J: Job>(data: Value) -> Result<J, Error> {
     serde_json::from_value(data).map_err(|source| Error::UnreadableJob {
         queue: J::options().queue,
@@ -160,6 +159,12 @@ pub struct QueueOptions {
     pub(crate) global_concurrency: Option<u32>,
     pub(crate) rate: Option<(u32, Duration)>,
     pub(crate) lock: Duration,
+    pub(crate) max_stalls: u32,
+    pub(crate) max_starts: Option<u32>,
+    pub(crate) retention_completed: Option<Duration>,
+    pub(crate) retention_failed: Option<Duration>,
+    pub(crate) most_completed: Option<usize>,
+    pub(crate) most_failed: Option<usize>,
 }
 
 impl Default for QueueOptions {
@@ -169,6 +174,12 @@ impl Default for QueueOptions {
             global_concurrency: None,
             rate: None,
             lock: Duration::from_secs(30),
+            max_stalls: 1,
+            max_starts: None,
+            retention_completed: None,
+            retention_failed: None,
+            most_completed: None,
+            most_failed: None,
         }
     }
 }
@@ -198,6 +209,42 @@ impl QueueOptions {
         self
     }
 
+    /// How often a job may lose its process, such as in a crash, and still run again. Defaults to 1. `BullMQ` fails the job after that, without running it. A job of a schedule has no such limit.
+    pub fn max_stalls(&mut self, stalls: u32) -> &mut Self {
+        self.max_stalls = stalls;
+        self
+    }
+
+    /// How often a job may start in all, which also counts the runs after a release, a crash or its children. Defaults to no limit. `BullMQ` fails the job at the start after that, without running it.
+    pub fn max_starts(&mut self, starts: u32) -> &mut Self {
+        self.max_starts = Some(starts);
+        self
+    }
+
+    /// How long the completed jobs of this queue are kept, in whole seconds. Defaults to [`Config::retention_completed`](crate::Config::retention_completed).
+    pub fn keep_completed_for(&mut self, duration: impl Into<ExactDuration>) -> &mut Self {
+        self.retention_completed = Some(*duration.into());
+        self
+    }
+
+    /// How long the failed jobs of this queue are kept, in whole seconds. Defaults to [`Config::retention_failed`](crate::Config::retention_failed).
+    pub fn keep_failed_for(&mut self, duration: impl Into<ExactDuration>) -> &mut Self {
+        self.retention_failed = Some(*duration.into());
+        self
+    }
+
+    /// How many completed jobs of this queue are kept at most, the latest ones. Defaults to no limit. They still go once they're too old, and 0 keeps none.
+    pub fn keep_completed(&mut self, jobs: usize) -> &mut Self {
+        self.most_completed = Some(jobs);
+        self
+    }
+
+    /// How many failed jobs of this queue are kept at most, the latest ones. Defaults to no limit. They still go once they're too old, and 0 keeps none.
+    pub fn keep_failed(&mut self, jobs: usize) -> &mut Self {
+        self.most_failed = Some(jobs);
+        self
+    }
+
     fn invalid(&self) -> Option<QueueLimit> {
         if self.concurrency == 0 {
             return Some(QueueLimit::Concurrency);
@@ -207,6 +254,9 @@ impl QueueOptions {
         }
         if self.lock < Duration::from_secs(1) {
             return Some(QueueLimit::Lock);
+        }
+        if self.max_starts == Some(0) {
+            return Some(QueueLimit::Starts);
         }
 
         match self.rate {
@@ -287,23 +337,187 @@ impl Repeat {
 #[derive(Debug)]
 pub struct Schedule {
     id: String,
-    queue: &'static str,
+    pub(crate) queue: &'static str,
     job: &'static str,
     data: Value,
     options: bullmq::JobOptions,
     repeat: Repeat,
+    limit: Option<u32>,
+    from: Option<Timestamp>,
+    until: Option<Timestamp>,
     enabled: bool,
 }
 
 enum State {
-    Changed,
+    /// Redis holds no schedule or another one. `BullMQ` keeps the count and the next run of the old one, unless it's removed first.
+    Changed {
+        restarts: bool,
+    },
     Planned,
-    Lost,
+    /// The run with this number is missing.
+    Lost {
+        run: u64,
+    },
+    /// The last run of the limit is over.
+    Ended,
+}
+
+/// A schedule on its way to the queue, from [`Bullmq::schedule`]. Awaiting it stores the schedule, and says there what it fails with.
+#[derive(Debug)]
+#[must_use = "a schedule is stored only when it is awaited"]
+pub struct PendingSchedule<'a> {
+    bullmq: &'a Bullmq,
+    schedule: Result<Schedule, Error>,
+}
+
+impl PendingSchedule<'_> {
+    /// Ends the schedule after this many runs, as [`Schedule::limit`] does.
+    pub fn limit(self, runs: u32) -> Self {
+        self.with(|schedule| schedule.limit(runs))
+    }
+
+    /// Plans no run before this time, as [`Schedule::from`] does.
+    pub fn from(self, time: impl Into<Timestamp>) -> Self {
+        self.with(|schedule| schedule.from(time))
+    }
+
+    /// Plans no run after this time, as [`Schedule::until`] does.
+    pub fn until(self, time: impl Into<Timestamp>) -> Self {
+        self.with(|schedule| schedule.until(time))
+    }
+
+    fn with(mut self, change: impl FnOnce(&mut Schedule) -> &mut Schedule) -> Self {
+        if let Ok(schedule) = &mut self.schedule {
+            change(schedule);
+        }
+        self
+    }
+}
+
+impl<'a> IntoFuture for PendingSchedule<'a> {
+    type Output = Result<(), Error>;
+    type IntoFuture = BoxFuture<'a, Self::Output>;
+
+    fn into_future(self) -> Self::IntoFuture {
+        Box::pin(async move {
+            let schedule = self.schedule?;
+            schedule.check()?;
+
+            schedule.ensure(self.bullmq).await
+        })
+    }
+}
+
+impl Bullmq {
+    /// Await the result to dispatch a registered job again and again from now on, such as once per customer. It's the counterpart of [`Queues::schedule`] for a running application, and calling it again with the same settings changes nothing.
+    ///
+    /// The schedule stays until it's [removed](Self::unschedule), also across restarts. The server only repairs the schedules of [`Queues::schedule`], so call this again when a crash may have lost the next run.
+    ///
+    /// Awaiting fails with [`Error::UnknownJob`] for a job that isn't registered, with [`Error::UnserializableJob`] for one that can't be stored, with [`Error::ZeroInterval`], [`Error::UnreachableCron`] or [`Error::NoRuns`] for a schedule that never runs, with [`Error::Timeout`] when Redis is too slow, and with [`Error::Bullmq`] when it refuses the schedule. After the last two, the schedule may be missing, so call this again.
+    pub fn schedule<J: Job>(
+        &self,
+        id: impl Display,
+        job: J,
+        repeat: Repeat,
+    ) -> PendingSchedule<'_> {
+        let schedule = serde_json::to_value(job)
+            .map_err(unserializable::<J>)
+            .map(|data| Schedule::new::<J>(id, data, repeat))
+            .and_then(|schedule| {
+                if self.runs::<J>(schedule.queue) {
+                    Ok(schedule)
+                } else {
+                    Err(Error::UnknownJob {
+                        queue: schedule.queue,
+                        job: J::NAME,
+                    })
+                }
+            });
+
+        PendingSchedule {
+            bullmq: self,
+            schedule,
+        }
+    }
+
+    /// The schedules that Redis holds for the queue, also those of [`Queues::schedule`], by the time of their next run. The `key` of each is its id for [`unschedule`](Self::unschedule).
+    ///
+    /// # Errors
+    ///
+    /// Fails like [`pause`](Self::pause).
+    pub async fn schedules(
+        &self,
+        queue: impl Into<&'static str>,
+    ) -> Result<Vec<JobSchedulerJson>, Error> {
+        let queue = queue.into();
+
+        self.within(Operation::ReadSchedules { queue }, async {
+            let queue = self.queue(queue).await?;
+
+            Ok(queue.get_job_schedulers(0, -1, true).await?)
+        })
+        .await
+    }
+
+    /// Removes a schedule and its next run, unless that runs already. A job can end its own schedule with it. A schedule from [`Queues::schedule`] comes back at the next start.
+    ///
+    /// # Errors
+    ///
+    /// Fails with [`Error::UnknownQueue`] for a queue that isn't registered, with [`Error::Timeout`] when Redis is too slow, and with [`Error::Bullmq`] when it refuses the change. After the last two, call it again. A run that was due may still start then.
+    pub async fn unschedule(
+        &self,
+        queue: impl Into<&'static str>,
+        id: impl Display,
+    ) -> Result<(), Error> {
+        let (queue, schedule) = (queue.into(), id.to_string());
+        let operation = Operation::RemoveSchedule {
+            queue,
+            schedule: schedule.clone(),
+        };
+
+        self.within(operation, async {
+            let queue = self.queue(queue).await?;
+            let current = queue.get_job_scheduler(&schedule).await?;
+            queue.remove_job_scheduler(&schedule).await?;
+            // BullMQ only removes a run that is still delayed.
+            if let Some(next) = current.and_then(|current| current.next) {
+                let run = run_id(&schedule, next);
+                if let JobState::Waiting | JobState::Prioritized = queue.get_job_state(&run).await?
+                {
+                    queue.remove(&run).await?;
+                }
+            }
+
+            Ok(())
+        })
+        .await
+    }
 }
 
 impl Schedule {
     /// How long `BullMQ` gets to plan the next run after the last one finished.
     const RECHECK: Duration = Duration::from_secs(2);
+
+    fn new<J: Job>(id: impl Display, data: Value, repeat: Repeat) -> Self {
+        let options = J::options();
+
+        Self {
+            id: id.to_string(),
+            queue: options.queue,
+            job: J::NAME,
+            data,
+            // BullMQ doesn't store the order for a schedule, so it would never match.
+            options: bullmq::JobOptions {
+                lifo: None,
+                ..options.to_bullmq()
+            },
+            repeat,
+            limit: None,
+            from: None,
+            until: None,
+            enabled: true,
+        }
+    }
 
     /// Removes the schedule at start when `enabled` is false.
     pub fn when(&mut self, enabled: bool) -> &mut Self {
@@ -311,8 +525,35 @@ impl Schedule {
         self
     }
 
+    /// Ends the schedule after this many runs. The tries of one job are one run. Another setting of the schedule or of its job starts the count again.
+    ///
+    /// A crash right after a run can repeat it on a queue that doesn't keep its finished jobs, because nothing shows then that it ran.
+    pub fn limit(&mut self, runs: u32) -> &mut Self {
+        self.limit = Some(runs);
+        self
+    }
+
+    /// Plans no run before this time, which is the first run of a [`Repeat::Every`].
+    pub fn from(&mut self, time: impl Into<Timestamp>) -> &mut Self {
+        self.from = Some(time.into());
+        self
+    }
+
+    /// Plans no run after this time. The schedule is removed at the first start after it.
+    pub fn until(&mut self, time: impl Into<Timestamp>) -> &mut Self {
+        self.until = Some(time.into());
+        self
+    }
+
     fn check(&self) -> Result<(), Error> {
         let (queue, schedule) = (self.queue, || self.id.clone());
+        if self.limit == Some(0) {
+            return Err(Error::NoRuns {
+                queue,
+                schedule: schedule(),
+            });
+        }
+
         match &self.repeat {
             Repeat::Every(interval) if millis(*interval) == 0 => Err(Error::ZeroInterval {
                 queue,
@@ -334,66 +575,109 @@ impl Schedule {
 
     /// Registers the schedule when it changed or lost its next run. Doing it every time would delete a run that is due.
     pub(crate) async fn ensure(&self, bullmq: &Bullmq) -> Result<(), Error> {
-        if !self.enabled {
-            return self.remove(bullmq).await;
+        if !self.enabled || self.is_over() {
+            return bullmq.unschedule(self.queue, &self.id).await;
         }
 
         match self.state(bullmq).await? {
-            State::Planned => Ok(()),
-            State::Changed | State::Lost => self.register(bullmq).await,
+            State::Planned | State::Ended => Ok(()),
+            State::Changed { restarts } => {
+                if restarts {
+                    bullmq.unschedule(self.queue, &self.id).await?;
+                }
+                self.register(bullmq, 1).await
+            }
+            State::Lost { run } => self.register(bullmq, run).await,
         }
     }
 
     /// Leaves a schedule with other settings alone, because another process wrote it.
     pub(crate) async fn repair(&self, bullmq: &Bullmq) -> Result<(), Error> {
-        if self.enabled && matches!(self.state(bullmq).await?, State::Lost) {
-            self.register(bullmq).await?;
+        if !self.enabled || self.is_over() {
+            return Ok(());
         }
 
-        Ok(())
+        match self.state(bullmq).await? {
+            State::Lost { run } => self.register(bullmq, run).await,
+            State::Changed { .. } | State::Planned | State::Ended => Ok(()),
+        }
+    }
+
+    fn is_over(&self) -> bool {
+        self.until.is_some_and(|until| since_epoch(until) < now())
     }
 
     async fn state(&self, bullmq: &Bullmq) -> Result<State, Error> {
         let mut lost = None;
-        while let Some((next, state)) = self.next_run(bullmq).await? {
+        loop {
+            let Some((current, state)) = self.current(bullmq).await? else {
+                return Ok(State::Changed { restarts: false });
+            };
+            if !self.matches(&current) {
+                let restarts = self.limit.is_some() || !self.starts_like(&current);
+                return Ok(State::Changed { restarts });
+            }
             if matches!(
                 state,
                 JobState::Waiting | JobState::Active | JobState::Delayed | JobState::Prioritized
             ) {
                 return Ok(State::Planned);
             }
-            if lost == Some(next) {
-                return Ok(State::Lost);
+            let run = current.iteration_count;
+            if self.limit.is_some_and(|limit| run >= limit.into()) {
+                return Ok(State::Ended);
             }
-            lost = Some(next);
+            if lost == Some(current.next) {
+                let run = match state {
+                    // The run is over or waits for its children, so the one after it is missing.
+                    JobState::Completed | JobState::Failed | JobState::WaitingChildren => run + 1,
+                    _ => run,
+                };
+
+                return Ok(State::Lost { run });
+            }
+            lost = Some(current.next);
             tokio::time::sleep(Self::RECHECK).await;
         }
-
-        Ok(State::Changed)
     }
 
-    /// The time and state of the next run, unless Redis holds other settings or none.
-    async fn next_run(&self, bullmq: &Bullmq) -> Result<Option<(u64, JobState)>, Error> {
+    /// What Redis holds under the id of the schedule, and where its next run is.
+    async fn current(
+        &self,
+        bullmq: &Bullmq,
+    ) -> Result<Option<(JobSchedulerJson, JobState)>, Error> {
         let operation = Operation::CheckSchedule {
             queue: self.queue,
             schedule: self.id.clone(),
         };
         let look = async {
             let queue = bullmq.queue(self.queue).await?;
-            let current = queue.get_job_scheduler(&self.id).await?;
-            let Some(current) = current.filter(|current| self.matches(current)) else {
+            let Some(mut current) = queue.get_job_scheduler(&self.id).await? else {
                 return Ok(None);
             };
-            let next = current.next.unwrap_or_default();
-            let id = format!("repeat:{}:{next}", self.id);
+            let run = run_id(&self.id, current.next.unwrap_or_default());
+            let state = queue.get_job_state(&run).await?;
+            // The job knows its number for sure, but only the schedule still has it once the job is gone.
+            let counted = queue.get_job(&run).await?;
+            let counted = counted.and_then(|job| job.opts().repeat.as_ref()?.count);
+            current.iteration_count = counted.unwrap_or(current.iteration_count);
 
-            Ok(Some((next, queue.get_job_state(&id).await?)))
+            Ok(Some((current, state)))
         };
 
         bullmq.within(operation, look).await
     }
 
-    async fn register(&self, bullmq: &Bullmq) -> Result<(), Error> {
+    /// Plans the run with this number.
+    async fn register(&self, bullmq: &Bullmq, run: u64) -> Result<(), Error> {
+        let repeat = self.repeat.to_bullmq();
+        let repeat = RepeatOptions {
+            limit: self.limit.map(Into::into),
+            start_date: self.start().or(repeat.start_date),
+            end_date: self.end(),
+            count: Some(run.saturating_sub(1)),
+            ..repeat
+        };
         let operation = Operation::RegisterSchedule {
             queue: self.queue,
             schedule: self.id.clone(),
@@ -401,11 +685,20 @@ impl Schedule {
         let next = bullmq
             .within(operation, async {
                 let queue = bullmq.queue(self.queue).await?;
+                if run > 1 {
+                    // BullMQ keeps the old number in the schedule, so the limit would let one more run through.
+                    let _: usize = queue
+                        .connection()
+                        .connection()
+                        .hset(format!("{}:{}", queue.keys().repeat(), self.id), "ic", run)
+                        .await
+                        .map_err(bullmq::Error::from)?;
+                }
 
                 Ok(queue
                     .upsert_job_scheduler(
                         &self.id,
-                        self.repeat.to_bullmq(),
+                        repeat,
                         Some(self.job),
                         Some(self.data.clone()),
                         Some(self.options.clone()),
@@ -428,20 +721,36 @@ impl Schedule {
         Ok(())
     }
 
-    async fn remove(&self, bullmq: &Bullmq) -> Result<(), Error> {
-        let operation = Operation::RemoveSchedule {
-            queue: self.queue,
-            schedule: self.id.clone(),
-        };
+    /// The start that `BullMQ` gets for a schedule that hasn't started yet.
+    fn start(&self) -> Option<u64> {
+        let from = since_epoch(self.from?);
+        if from <= now() {
+            return None;
+        }
 
-        bullmq
-            .within(operation, async {
-                let queue = bullmq.queue(self.queue).await?;
-                queue.remove_job_scheduler(&self.id).await?;
+        match self.repeat {
+            Repeat::Every(_) => Some(millis(from)),
+            // BullMQ looks for the first match after the start, which would miss one at that very time.
+            Repeat::Cron { .. } => Some(millis(from) - 1),
+        }
+    }
 
-                Ok(())
-            })
-            .await
+    fn end(&self) -> Option<u64> {
+        self.until.map(|until| millis(since_epoch(until)))
+    }
+
+    fn starts_like(&self, current: &JobSchedulerJson) -> bool {
+        match (self.start(), current.start_date) {
+            (Some(start), held) => held == Some(start),
+            (None, None) => true,
+            (None, Some(held)) => match self.repeat {
+                // An interval stores its first run as the start. The second one leaves room for the clock of another process.
+                Repeat::Every(interval) => {
+                    held <= millis(now()).saturating_add(millis(interval).saturating_mul(2))
+                }
+                Repeat::Cron { .. } => held <= millis(now()),
+            },
+        }
     }
 
     fn matches(&self, current: &JobSchedulerJson) -> bool {
@@ -450,6 +759,9 @@ impl Schedule {
 
         current.name == self.job
             && self.repeat.matches(current)
+            && self.starts_like(current)
+            && current.limit == self.limit.map(Into::into)
+            && current.end_date == self.end()
             && data == self.data
             && current.opts == serde_json::to_value(&self.options).ok()
     }

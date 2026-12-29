@@ -1,6 +1,7 @@
 //! Jobs, queues and schedules on a real Redis or Valkey.
 
 use std::collections::HashMap;
+use std::ops::Range;
 use std::panic::AssertUnwindSafe;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
@@ -9,24 +10,32 @@ use std::time::{Duration, Instant};
 use futures::FutureExt;
 use laravel::Application;
 use laravel::config::Env;
-use laravel::time::ToSpan;
+use laravel::time::{Timestamp, ToSpan};
 use laravel_bullmq::bullmq;
 use laravel_bullmq::bullmq::job_scheduler::RepeatOptions;
-use laravel_bullmq::bullmq::types::{BackoffStrategy, KeepJobs, RemoveOnFinish};
+use laravel_bullmq::bullmq::types::{BackoffStrategy, JobProgress, KeepJobs, RemoveOnFinish};
+use laravel_bullmq::bullmq::{QueueEvent, QueueEvents};
 use laravel_bullmq::chrono_tz::Tz;
 use laravel_bullmq::croner::Cron;
 use laravel_bullmq::croner::errors::CronError;
 use laravel_bullmq::{
-    Attempt, Bullmq, Error, Job, JobOptions, Operation, PendingDispatch, QueueLimit, Queues,
-    Repeat, ServiceProvider,
+    Attempt, Bullmq, Error, Job, JobOptions, JobState, Operation, PendingDispatch, QueueLimit,
+    Queues, Repeat, ServiceProvider, bulk,
 };
+use rcgen::{BasicConstraints, CertificateParams, CertifiedIssuer, IsCa, KeyPair};
 use redis::AsyncCommands;
 use redis::acl::Rule;
 use serde::{Deserialize, Serialize};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncReadExt, AsyncWriteExt, copy_bidirectional};
+use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Notify;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::time::{sleep, timeout};
+use tokio_rustls::TlsAcceptor;
+use tokio_rustls::rustls::crypto::aws_lc_rs;
+use tokio_rustls::rustls::pki_types::PrivateKeyDer;
+use tokio_rustls::rustls::server::WebPkiClientVerifier;
+use tokio_rustls::rustls::{RootCertStore, ServerConfig};
 use url::Url;
 
 type Entry = (String, u32, Instant);
@@ -754,9 +763,9 @@ impl Passed {
     }
 }
 
-/// The URL of a Redis behind the fault, with the credentials and database of the real one.
-async fn proxy(fault: Fault) -> String {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+/// A listener in front of Redis, its URL with the credentials and database of the real one, and the address of that.
+async fn in_front_of_redis() -> (TcpListener, String, (String, u16)) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let mut url = Url::parse(&redis()).unwrap();
     let address = (
         url.host_str().unwrap().to_owned(),
@@ -765,6 +774,13 @@ async fn proxy(fault: Fault) -> String {
     url.set_host(Some("127.0.0.1")).unwrap();
     url.set_port(Some(listener.local_addr().unwrap().port()))
         .unwrap();
+
+    (listener, url.into(), address)
+}
+
+/// The URL of a Redis behind the fault.
+async fn proxy(fault: Fault) -> String {
+    let (listener, url, address) = in_front_of_redis().await;
     tokio::spawn(async move {
         let mut connections = 0;
         while let Ok((mut client, _)) = listener.accept().await {
@@ -781,7 +797,7 @@ async fn proxy(fault: Fault) -> String {
             }
             let (fault, address) = (fault.clone(), address.clone());
             tokio::spawn(async move {
-                let mut server = tokio::net::TcpStream::connect(address).await.unwrap();
+                let mut server = TcpStream::connect(address).await.unwrap();
                 let (mut request, mut answer) = (vec![0; 65536], vec![0; 65536]);
                 let (mut requests, mut answers) = (Passed::default(), Passed::default());
                 let pause = async |passed: &mut Passed, bytes: &[u8]| {
@@ -818,7 +834,7 @@ async fn proxy(fault: Fault) -> String {
         }
     });
 
-    url.into()
+    url
 }
 
 #[cfg(unix)]
@@ -1751,6 +1767,20 @@ async fn a_wrong_registration_stops_the_application_and_says_what_is_wrong() {
         ),
         (
             |queues| {
+                queues.queue("cards").max_starts(0);
+            },
+            |error| {
+                matches!(
+                    error,
+                    Error::InvalidQueue {
+                        queue: "cards",
+                        limit: QueueLimit::Starts
+                    }
+                )
+            },
+        ),
+        (
+            |queues| {
                 queues.job::<Render>().job::<Impostor>();
             },
             |error| {
@@ -1885,13 +1915,81 @@ async fn durations_need_a_unit() {
 }
 
 #[tokio::test]
+async fn a_wrong_connection_stops_the_application_and_says_what_is_wrong() {
+    type Case<'a> = (&'a [(&'a str, &'a str)], &'a str);
+    let nodes = ("REDIS_CLUSTER_NODES", "redis://b:6379,redis://c:6379");
+    let sentinels = ("REDIS_SENTINEL_NODES", "redis://b:26379");
+    let cases: &[Case] = &[
+        (
+            &[nodes, sentinels],
+            "`REDIS_CLUSTER_NODES` and `REDIS_SENTINEL_NODES` exclude each other",
+        ),
+        (
+            &[sentinels, ("REDIS_URL", "redis+unix:///run/redis.sock")],
+            "with `REDIS_SENTINEL_NODES`, `REDIS_URL` has to be a `redis://` or `rediss://` URL",
+        ),
+        (
+            &[
+                nodes,
+                ("REDIS_URL", "redis+unix:///run/redis.sock"),
+                ("QUEUE_PREFIX", "{cards}"),
+            ],
+            "`REDIS_CLUSTER_NODES` and its `REDIS_URL` have to be `redis://` or `rediss://` URLs",
+        ),
+        (
+            &[
+                ("REDIS_CLUSTER_NODES", "b:6379"),
+                ("QUEUE_PREFIX", "{cards}"),
+            ],
+            "`REDIS_CLUSTER_NODES` and its `REDIS_URL` have to be `redis://` or `rediss://` URLs",
+        ),
+        (
+            &[nodes],
+            "on a Redis Cluster, `QUEUE_PREFIX` needs a part in braces, such as `{cards}`",
+        ),
+        (
+            &[nodes, ("QUEUE_PREFIX", "{}cards")],
+            "on a Redis Cluster, `QUEUE_PREFIX` needs a part in braces, such as `{{}cards}`",
+        ),
+        (
+            &[("REDIS_TLS_CA", "/missing.pem")],
+            "the certificate file `/missing.pem` can't be read",
+        ),
+        (
+            &[("REDIS_TLS_CERT", "/missing.pem")],
+            "`REDIS_TLS_CERT` and `REDIS_TLS_KEY` need each other",
+        ),
+        (
+            &[("REDIS_TLS_KEY", "/missing.pem")],
+            "`REDIS_TLS_CERT` and `REDIS_TLS_KEY` need each other",
+        ),
+    ];
+    for (settings, expected) in cases {
+        let required = [("REDIS_URL", "redis://a:6379"), ("QUEUE_PREFIX", "cards")];
+        let app = Application::configure()
+            .replace_env(Env::from_iter(required.iter().chain(*settings).copied()))
+            .with_providers(|providers| {
+                providers.add(ServiceProvider::new(|_, _| {}));
+            })
+            .create();
+        let error = app.boot().await.unwrap_err();
+        let error = error.downcast_ref::<Error>().unwrap();
+        assert_eq!(&error.to_string(), expected);
+    }
+}
+
+#[tokio::test]
 async fn debug_output_hides_the_password_of_redis() {
-    for url in [
-        "redis://:secret@cache:6379/2",
-        "redis+unix:///run/redis.sock?pass=secret",
-        "secret, which is no URL",
-    ] {
-        let app = application_on(url, "password", |_| {});
+    let url = "redis://:secret@cache:6379/2";
+    let socket = "redis+unix:///run/redis.sock?pass=secret";
+    let cases: &[&[(&str, &str)]] = &[
+        &[("REDIS_URL", url), ("REDIS_CLUSTER_NODES", url)],
+        &[("REDIS_URL", url), ("REDIS_SENTINEL_NODES", url)],
+        &[("REDIS_URL", socket)],
+        &[("REDIS_URL", "secret, which is no URL")],
+    ];
+    for settings in cases {
+        let app = application_with(settings, "{password}", |_| {});
         let bullmq = app.resolve::<Bullmq>().await;
         let config = app
             .scope(async || {
@@ -1917,13 +2015,7 @@ async fn a_schedule_that_lost_its_next_run_gets_a_new_one() {
     });
     start(&app).await;
     let queue = app.resolve::<Bullmq>().await.queue("sweep").await.unwrap();
-    let scheduler = queue.get_job_scheduler("nightly").await.unwrap().unwrap();
-    let id = format!("repeat:nightly:{}", scheduler.next.unwrap());
-    let redis = redis::Client::open(redis()).unwrap();
-    let mut redis = redis.get_multiplexed_async_connection().await.unwrap();
-    let removed: usize = redis.zrem(queue.keys().delayed(), &id).await.unwrap();
-    let deleted: usize = redis.del(queue.keys().job_key(&id)).await.unwrap();
-    assert_eq!((removed, deleted), (1, 1));
+    lose_the_next_run(&queue, "nightly").await;
     assert_eq!(queue.get_delayed_count().await.unwrap(), 0);
     start(&app).await;
     assert_eq!(queue.get_delayed_count().await.unwrap(), 1);
@@ -2597,4 +2689,1473 @@ async fn a_flow_gives_up_when_redis_hangs() {
         );
     })
     .await;
+}
+
+/// What a [`Task`] does after it logged its start.
+#[derive(Clone, Copy, Serialize, Deserialize)]
+enum Act {
+    Finish,
+    Sleep,
+    Error,
+    Fail,
+    FailAndError,
+    ReleaseAndFail,
+    Release,
+    ReleaseAndComplete,
+    LimitQueue,
+    Unschedule,
+    Report,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Task {
+    test: String,
+    name: String,
+    act: Act,
+}
+
+impl Job for Task {
+    const NAME: &'static str = "task";
+    fn options() -> JobOptions {
+        JobOptions::new()
+            .queue("tasks")
+            .tries(4)
+            .backoff([100.milliseconds(), 700.milliseconds()])
+    }
+    fn deduplication_id(&self) -> String {
+        self.name.clone()
+    }
+    async fn handle(self, attempt: &Attempt) -> laravel::Result<()> {
+        log(&self.test, &self.name, attempt.number());
+        match self.act {
+            Act::Finish => {}
+            Act::Sleep => sleep(Duration::from_millis(700)).await,
+            Act::Error => return Err(laravel::Error::msg("down")),
+            Act::Fail => attempt.fail(laravel::Error::msg("refused")),
+            Act::FailAndError => {
+                attempt.fail(laravel::Error::msg("refused"));
+                return Err(laravel::Error::msg("down"));
+            }
+            Act::ReleaseAndFail => {
+                attempt.release(0.seconds());
+                attempt.fail(laravel::Error::msg("refused"));
+            }
+            Act::Release => attempt.release(0.seconds()),
+            Act::ReleaseAndComplete => {
+                attempt.release(0.seconds());
+                attempt.complete_with("done")?;
+            }
+            Act::LimitQueue => {
+                if attempt.job().attempts_started() == 1 {
+                    attempt.rate_limit(1.seconds()).await?;
+                }
+            }
+            Act::Unschedule => {
+                let bullmq = laravel::resolve::<Bullmq>().await?;
+                bullmq.unschedule("tasks", &self.name).await?;
+            }
+            Act::Report => {
+                attempt.log("began").await?;
+                attempt.progress(50).await?;
+                attempt.log("ended").await?;
+                attempt.complete_with("done")?;
+            }
+        }
+        Ok(())
+    }
+}
+
+fn task(test: &str, name: &str, act: Act) -> Task {
+    Task {
+        test: test.into(),
+        name: name.into(),
+        act,
+    }
+}
+
+fn tasks(queues: &mut Queues) {
+    queues.job::<Task>();
+}
+
+#[tokio::test]
+async fn a_backoff_waits_through_its_list_and_repeats_the_last_delay() {
+    let test = "backoff-list";
+    let mut entries = listen(test);
+    let app = application(test, tasks);
+    start(&app).await;
+    app.scope(async || task(test, "bad", Act::Error).dispatch().await.unwrap())
+        .await;
+    let mut runs = Vec::new();
+    for number in 1..=4 {
+        let run = next(&mut entries).await;
+        assert_eq!(run.1, number);
+        runs.push(run.2);
+    }
+    let gaps: Vec<_> = runs
+        .windows(2)
+        .map(|pair| (pair[1] - pair[0]).as_millis())
+        .collect();
+    assert!(
+        (80..600).contains(&gaps[0]) && gaps[1] >= 680 && gaps[2] >= 680 && gaps[2] < 1300,
+        "{gaps:?}"
+    );
+    settle(&app, "tasks", [0, 1, 0, 0]).await;
+    stop(&app).await;
+}
+
+#[tokio::test]
+async fn a_job_that_fails_itself_is_not_tried_again() {
+    let test = "fail";
+    let mut entries = listen(test);
+    let app = application(test, tasks);
+    start(&app).await;
+    let acts = [Act::Fail, Act::FailAndError, Act::ReleaseAndFail];
+    app.scope(async || {
+        for act in acts {
+            task(test, "refused", act).dispatch().await.unwrap();
+        }
+    })
+    .await;
+    settle(&app, "tasks", [0, 3, 0, 0]).await;
+    for _ in acts {
+        assert_eq!(next(&mut entries).await.1, 1);
+    }
+    let queue = app.resolve::<Bullmq>().await.queue("tasks").await.unwrap();
+    for failed in queue.get_failed(0, -1).await.unwrap() {
+        assert_eq!(failed.failed_reason(), "refused");
+    }
+    app.scope(async || {
+        task(test, "done", Act::ReleaseAndComplete)
+            .dispatch()
+            .await
+            .unwrap();
+    })
+    .await;
+    settle(&app, "tasks", [1, 3, 0, 0]).await;
+    stop(&app).await;
+    expect(&mut entries, "done").await;
+    assert!(entries.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn a_paused_queue_keeps_its_jobs_and_runs_them_in_their_order_after_it() {
+    let test = "order";
+    let mut entries = listen(test);
+    let app = application(test, tasks);
+    let bullmq = app.resolve::<Bullmq>().await;
+    start(&app).await;
+    bullmq.pause("tasks").await.unwrap();
+    assert!(bullmq.is_paused("tasks").await.unwrap());
+    app.scope(async || {
+        let dispatch = |name| task(test, name, Act::Finish).dispatch();
+        dispatch("less urgent").priority(5).await.unwrap();
+        dispatch("urgent").priority(1).await.unwrap();
+        dispatch("first").await.unwrap();
+        dispatch("second").priority(0).await.unwrap();
+        dispatch("last").lifo().await.unwrap();
+        dispatch("later").delay(1.hours()).await.unwrap();
+    })
+    .await;
+    sleep(Duration::from_millis(500)).await;
+    assert!(entries.try_recv().is_err());
+    let sizes = bullmq.sizes("tasks").await.unwrap();
+    assert_eq!((sizes.pending, sizes.delayed, sizes.reserved), (5, 1, 0));
+
+    bullmq.resume("tasks").await.unwrap();
+    assert!(!bullmq.is_paused("tasks").await.unwrap());
+    for name in ["last", "first", "second", "urgent", "less urgent"] {
+        expect(&mut entries, name).await;
+    }
+    stop(&app).await;
+}
+
+#[tokio::test]
+async fn once_per_drops_duplicates_for_its_window_also_after_the_first_finished() {
+    let test = "once-per";
+    let mut entries = listen(test);
+    let app = application(test, tasks);
+    start(&app).await;
+    app.scope(async || {
+        let dispatch = async |name, window: Duration| {
+            let window = i64::try_from(window.as_millis()).unwrap().milliseconds();
+            let sent = task(test, name, Act::Finish).dispatch().once_per(window);
+            sent.await.unwrap();
+        };
+        let window = Duration::from_millis(1500);
+        let began = Instant::now();
+        dispatch("a", window).await;
+        expect(&mut entries, "a").await;
+        settle(&app, "tasks", [1, 0, 0, 0]).await;
+        dispatch("a", window).await;
+        dispatch("b", window).await;
+        expect(&mut entries, "b").await;
+        sleep((window + Duration::from_millis(200)).saturating_sub(began.elapsed())).await;
+        dispatch("a", window).await;
+        expect(&mut entries, "a").await;
+
+        dispatch("c", Duration::ZERO).await;
+        dispatch("c", Duration::ZERO).await;
+        expect(&mut entries, "c").await;
+        expect(&mut entries, "c").await;
+    })
+    .await;
+    settle(&app, "tasks", [5, 0, 0, 0]).await;
+    stop(&app).await;
+    assert!(entries.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn a_job_is_removed_by_its_id_unless_it_runs() {
+    let test = "job-id";
+    let mut entries = listen(test);
+    let app = application(test, |queues| {
+        queues.job::<Task>();
+        flows(queues);
+    });
+    let bullmq = app.resolve::<Bullmq>().await;
+    start(&app).await;
+    app.scope(async || {
+        let child = Leaf(step(test, "child")).dispatch().delay(1.hours());
+        let parent = Top(step(test, "parent")).dispatch().id("flow-a");
+        parent.after(child).await.unwrap();
+        assert_eq!(bullmq.sizes("top").await.unwrap().waiting_children, 1);
+        assert!(bullmq.remove("top", "flow-a").await.unwrap());
+        assert_eq!(bullmq.sizes("top").await.unwrap().waiting_children, 0);
+        assert_eq!(bullmq.sizes("leaves").await.unwrap().delayed, 0);
+
+        for _ in 0..2 {
+            let reminder = task(test, "reminder", Act::Finish).dispatch();
+            reminder.delay(1.hours()).id("reminder-a").await.unwrap();
+        }
+        assert_eq!(bullmq.sizes("tasks").await.unwrap().delayed, 1);
+        assert!(bullmq.remove("tasks", "reminder-a").await.unwrap());
+        assert_eq!(bullmq.sizes("tasks").await.unwrap().delayed, 0);
+
+        let running = task(test, "running", Act::Sleep).dispatch();
+        running.id("running-a").await.unwrap();
+        expect(&mut entries, "running").await;
+        assert!(!bullmq.remove("tasks", "running-a").await.unwrap());
+        settle(&app, "tasks", [1, 0, 0, 0]).await;
+
+        let dispatch = |id: &str| task(test, "refused", Act::Finish).dispatch().id(id);
+        let refused = dispatch("7").await;
+        assert!(matches!(refused, Err(Error::Bullmq(_))), "{refused:?}");
+        for id in ["meta", "a:b"] {
+            let refused = dispatch(id).await;
+            assert!(
+                matches!(refused, Err(Error::ReservedId { .. })),
+                "{refused:?}"
+            );
+            let flow = Top(step(test, "parent")).dispatch().after(dispatch(id));
+            let refused = flow.await;
+            assert!(
+                matches!(refused, Err(Error::ReservedId { .. })),
+                "{refused:?}"
+            );
+        }
+        bullmq.pause("tasks").await.unwrap();
+        for id in ["meta", "delayed", "id"] {
+            assert!(bullmq.find("tasks", id).await.unwrap().is_none());
+            assert!(!bullmq.prioritize("tasks", id, 1).await.unwrap());
+            bullmq.remove("tasks", id).await.unwrap();
+        }
+        assert!(bullmq.is_paused("tasks").await.unwrap());
+    })
+    .await;
+    stop(&app).await;
+}
+
+#[tokio::test]
+async fn a_bulk_dispatch_runs_every_job_by_its_rule_for_duplicates() {
+    let test = "bulk";
+    let mut entries = listen(test);
+    let app = application(test, |queues| {
+        queues.job::<Task>().job::<Render>();
+        queues.queue("cards").concurrency(5);
+    });
+    app.scope(async || {
+        bulk(["a", "b", "c"].map(|name| task(test, name, Act::Finish)))
+            .await
+            .unwrap();
+        bulk([(1, 1), (1, 2), (2, 3)].map(|(card, version)| render(test, card, version)))
+            .await
+            .unwrap();
+        bulk(Vec::<Render>::new()).await.unwrap();
+        let unknown = bulk([Sweep {}]).await.unwrap_err();
+        assert!(
+            matches!(unknown, Error::UnknownJob { queue: "sweep", .. }),
+            "{unknown:?}"
+        );
+    })
+    .await;
+    start(&app).await;
+    settle(&app, "tasks", [3, 0, 0, 0]).await;
+    settle(&app, "cards", [2, 0, 0, 0]).await;
+    stop(&app).await;
+    let mut seen = Vec::new();
+    while let Ok(entry) = entries.try_recv() {
+        seen.push(entry.0);
+    }
+    seen.sort();
+    assert_eq!(
+        seen,
+        ["a", "b", "c", "end 2", "end 3", "start 2", "start 3"]
+    );
+}
+
+#[tokio::test]
+async fn a_parent_reads_the_results_and_the_errors_of_its_children() {
+    #[derive(Debug, PartialEq, Serialize, Deserialize)]
+    struct Size {
+        bytes: u64,
+    }
+
+    #[derive(Serialize, Deserialize)]
+    struct Measure(Option<u64>);
+
+    impl Job for Measure {
+        const NAME: &'static str = "measure";
+        #[expect(
+            clippy::unused_async_trait_impl,
+            reason = "this job has nothing to await"
+        )]
+        async fn handle(self, attempt: &Attempt) -> laravel::Result<()> {
+            match self.0 {
+                Some(0) => Err(laravel::Error::msg("empty")),
+                Some(bytes) => Ok(attempt.complete_with(Size { bytes })?),
+                None => Ok(()),
+            }
+        }
+    }
+
+    #[derive(Serialize, Deserialize)]
+    struct Total {
+        test: String,
+    }
+
+    impl Job for Total {
+        const NAME: &'static str = "total";
+        async fn handle(self, attempt: &Attempt) -> laravel::Result<()> {
+            let sizes = attempt.child_results::<Size>().await?;
+            assert_eq!(sizes.len(), 2);
+            let bytes: u64 = sizes.iter().map(|size| size.bytes).sum();
+            log(&self.test, bytes.to_string(), 0);
+            log(&self.test, attempt.child_failures().await?.join(","), 0);
+            let unreadable = attempt.child_results::<String>().await.unwrap_err();
+            log(&self.test, unreadable.to_string(), 0);
+            let unstorable = HashMap::from([((1, 2), 3)]);
+            let refused = attempt.complete_with(unstorable).unwrap_err();
+            log(&self.test, refused.to_string(), 0);
+
+            Ok(())
+        }
+    }
+
+    let test = "results";
+    let mut entries = listen(test);
+    let app = application(test, |queues| {
+        queues.job::<Measure>().job::<Total>();
+    });
+    start(&app).await;
+    app.scope(async || {
+        Total { test: test.into() }
+            .dispatch()
+            .after(Measure(Some(3)).dispatch())
+            .after(Measure(Some(4)).dispatch())
+            .after(Measure(None).dispatch())
+            .after_any(Measure(Some(0)).dispatch())
+            .await
+            .unwrap();
+    })
+    .await;
+    for text in [
+        "7",
+        "empty",
+        "a child's result can't be read by the job `total` on the queue `default`",
+        "a value of the job `total` on the queue `default` can't be stored as JSON",
+    ] {
+        expect(&mut entries, text).await;
+    }
+    settle(&app, "default", [4, 1, 0, 0]).await;
+    stop(&app).await;
+}
+
+#[tokio::test]
+async fn a_job_saves_its_progress_and_continues_from_its_updated_data() {
+    #[derive(Serialize, Deserialize)]
+    struct Import {
+        test: String,
+        row: u32,
+    }
+
+    impl Job for Import {
+        const NAME: &'static str = "import";
+        fn options() -> JobOptions {
+            JobOptions::new().tries(2)
+        }
+        async fn handle(mut self, attempt: &Attempt) -> laravel::Result<()> {
+            log(&self.test, self.row.to_string(), attempt.number());
+            if self.row == 0 {
+                self.row = 40;
+                attempt.update(&self).await?;
+                let other = attempt.update(&render(&self.test, 1, 1)).await;
+                assert!(matches!(other, Err(Error::OtherJob { .. })), "{other:?}");
+                attempt.progress(40).await?;
+                attempt.log("Read 40 rows.").await?;
+                return Err(laravel::Error::msg("down"));
+            }
+            attempt.log("Read the rest.").await?;
+            Ok(())
+        }
+    }
+
+    async fn progress(events: &QueueEvents) -> (String, serde_json::Value) {
+        loop {
+            let entry = events.next_event().await.unwrap();
+            if let QueueEvent::Progress { job_id, data } = entry.event {
+                return (job_id, data);
+            }
+        }
+    }
+
+    let test = "import";
+    let mut entries = listen(test);
+    let app = application(test, |queues| {
+        queues.job::<Import>();
+    });
+    let bullmq = app.resolve::<Bullmq>().await;
+    let unknown = bullmq.events("boards").await.err().unwrap();
+    assert!(matches!(unknown, Error::UnknownQueue("boards")));
+    let events = bullmq.events("default").await.unwrap();
+    sleep(Duration::from_millis(300)).await;
+    start(&app).await;
+    app.scope(async || {
+        let test = test.into();
+        let import = Import { test, row: 0 }.dispatch();
+        import.id("import-a").await.unwrap();
+    })
+    .await;
+    for run in [("0", 1), ("40", 2)] {
+        let entry = next(&mut entries).await;
+        assert_eq!((entry.0.as_str(), entry.1), run);
+    }
+    let reported = timeout(Duration::from_secs(5), progress(&events)).await;
+    assert_eq!(reported.unwrap(), ("import-a".into(), 40.into()));
+    events.close().await;
+    settle(&app, "default", [1, 0, 0, 0]).await;
+
+    let queue = bullmq.queue("default").await.unwrap();
+    let job = queue.get_job("import-a").await.unwrap().unwrap();
+    let kept = match job.progress() {
+        JobProgress::Number(number) => *number,
+        JobProgress::Object(value) => value.as_f64().unwrap(),
+    };
+    assert!((kept - 40.0).abs() < f64::EPSILON);
+    let redis = redis::Client::open(redis()).unwrap();
+    let mut redis = redis.get_multiplexed_async_connection().await.unwrap();
+    let key = format!("{}:logs", queue.keys().job_key("import-a"));
+    let lines: Vec<String> = redis.lrange(key, 0, -1).await.unwrap();
+    assert_eq!(lines, ["Read 40 rows.", "Read the rest."]);
+    stop(&app).await;
+}
+
+#[tokio::test]
+async fn a_job_holds_back_its_queue_without_using_up_a_try() {
+    let test = "hold-back";
+    let mut entries = listen(test);
+    let app = application(test, |queues| {
+        queues.job::<Task>();
+        queues.queue("tasks").rate_limit(100, 1.seconds());
+    });
+    start(&app).await;
+    app.scope(async || {
+        let limits = task(test, "limits", Act::LimitQueue).dispatch();
+        limits.await.unwrap();
+        let limited = next(&mut entries).await;
+        assert_eq!(limited.0, "limits");
+        sleep(Duration::from_millis(200)).await;
+        task(test, "other", Act::Finish).dispatch().await.unwrap();
+        let mut seen = Vec::new();
+        for _ in 0..2 {
+            let run = next(&mut entries).await;
+            let waited = (run.2 - limited.2).as_millis();
+            assert!((950..4000).contains(&waited), "{waited}");
+            seen.push((run.0, run.1));
+        }
+        seen.sort();
+        assert_eq!(seen, [("limits".into(), 1), ("other".into(), 1)]);
+    })
+    .await;
+    settle(&app, "tasks", [2, 0, 0, 0]).await;
+    stop(&app).await;
+
+    let app = application("hold-back-unlimited", tasks);
+    start(&app).await;
+    app.scope(async || {
+        let limits = task(test, "limits", Act::LimitQueue).dispatch();
+        limits.await.unwrap();
+    })
+    .await;
+    // The second run doesn't ask again, so the job ends well.
+    settle(&app, "tasks", [1, 0, 0, 0]).await;
+    let queue = app.resolve::<Bullmq>().await.queue("tasks").await.unwrap();
+    assert_eq!(
+        queue.get_completed(0, 0).await.unwrap()[0].attempts_made(),
+        2
+    );
+    stop(&app).await;
+}
+
+#[tokio::test]
+async fn failed_jobs_run_again_with_all_of_their_tries() {
+    let test = "retry-failed";
+    let mut entries = listen(test);
+    let app = application(test, tasks);
+    let bullmq = app.resolve::<Bullmq>().await;
+    start(&app).await;
+    app.scope(async || task(test, "bad", Act::Error).dispatch().await.unwrap())
+        .await;
+    for tries in [0, 1] {
+        for number in 1..=4 {
+            assert_eq!(next(&mut entries).await.1, number);
+        }
+        settle(&app, "tasks", [0, 1, 0, 0]).await;
+        if tries == 0 {
+            assert_eq!(bullmq.sizes("tasks").await.unwrap().failed, 1);
+            assert_eq!(bullmq.retry_failed("tasks").await.unwrap(), 1);
+        }
+    }
+    stop(&app).await;
+    assert_eq!(
+        bullmq.retry_failed("cards").await.unwrap_err().to_string(),
+        "the queue `cards` isn't registered"
+    );
+}
+
+#[tokio::test]
+async fn clearing_a_queue_leaves_its_schedules() {
+    let test = "clear";
+    let _entries = listen(test);
+    let app = application(test, |queues| {
+        let hourly = Repeat::every(1.hours());
+        queues.schedule("hourly", task(test, "hourly", Act::Finish), hourly);
+    });
+    let bullmq = app.resolve::<Bullmq>().await;
+    start(&app).await;
+    stop(&app).await;
+    app.scope(async || {
+        let dispatch = |name| task(test, name, Act::Finish).dispatch();
+        dispatch("pending").await.unwrap();
+        dispatch("urgent").priority(1).await.unwrap();
+        dispatch("later").delay(1.hours()).await.unwrap();
+    })
+    .await;
+    let sizes = bullmq.sizes("tasks").await.unwrap();
+    assert_eq!((sizes.pending, sizes.delayed), (2, 2));
+    bullmq.clear("tasks").await.unwrap();
+    let sizes = bullmq.sizes("tasks").await.unwrap();
+    assert_eq!((sizes.pending, sizes.delayed), (0, 1));
+
+    app.scope(async || {
+        let pending = task(test, "pending", Act::Finish).dispatch();
+        pending.id("pending").await.unwrap();
+    })
+    .await;
+    let queue = bullmq.queue("tasks").await.unwrap();
+    let due = queue.get_delayed(0, -1).await.unwrap().remove(0);
+    due.promote().await.unwrap();
+    bullmq.clear("tasks").await.unwrap();
+    let left = page(&bullmq, JobState::Pending, 0..10).await;
+    assert_eq!(left, [due.id()], "the due run of the schedule");
+    assert!(bullmq.find("tasks", "pending").await.unwrap().is_none());
+
+    bullmq.unschedule("tasks", "hourly").await.unwrap();
+    assert_eq!(bullmq.state("tasks", due.id()).await.unwrap(), None);
+}
+
+#[tokio::test]
+async fn a_queue_limits_the_starts_of_a_job_and_how_long_it_keeps_finished_ones() {
+    let test = "starts";
+    let mut entries = listen(test);
+    let app = application(test, |queues| {
+        queues.job::<Task>().job::<Middle>();
+        queues
+            .queue("tasks")
+            .max_starts(3)
+            .keep_completed_for(0.seconds());
+        queues.queue("middle").keep_failed_for(0.seconds());
+    });
+    start(&app).await;
+    app.scope(async || {
+        task(test, "loop", Act::Release).dispatch().await.unwrap();
+        for _ in 0..3 {
+            expect(&mut entries, "loop").await;
+        }
+        settle(&app, "tasks", [0, 1, 0, 0]).await;
+
+        task(test, "done", Act::Finish).dispatch().await.unwrap();
+        expect(&mut entries, "done").await;
+        settle(&app, "tasks", [0, 1, 0, 0]).await;
+
+        Middle(step(test, "good")).dispatch().await.unwrap();
+        let bad = Step {
+            fails: true,
+            ..step(test, "bad")
+        };
+        Middle(bad).dispatch().await.unwrap();
+    })
+    .await;
+    for what in [
+        "start good",
+        "end good",
+        "start bad",
+        "start bad",
+        "start bad",
+    ] {
+        expect(&mut entries, what).await;
+    }
+    settle(&app, "middle", [1, 0, 0, 0]).await;
+    stop(&app).await;
+    assert!(entries.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn a_queue_limits_how_often_a_job_may_lose_its_process() {
+    for (test, stalls, expected) in [
+        ("no-stall", 0, [0, 1, 0, 0]),
+        ("one-stall", 1, [1, 0, 0, 0]),
+    ] {
+        let mut entries = listen(test);
+        let app = application(test, move |queues| {
+            queues.job::<Task>();
+            queues
+                .queue("tasks")
+                .lock_for(1.seconds())
+                .max_stalls(stalls);
+        });
+        app.scope(async || {
+            task(test, "lost", Act::Finish).dispatch().await.unwrap();
+        })
+        .await;
+        let options = bullmq::WorkerOptions {
+            connection: bullmq::options::RedisConnectionOptions::new().url(redis()),
+            prefix: format!("{test}-{}", std::process::id()),
+            lock_duration: 1000,
+            autorun: false,
+            ..Default::default()
+        };
+        let crashed = bullmq::Worker::with_options(
+            "tasks",
+            async |_: bullmq::Job, _| Ok(serde_json::Value::Null),
+            options,
+        )
+        .await
+        .unwrap();
+        assert!(crashed.get_next_job("crashed").await.unwrap().is_some());
+
+        start(&app).await;
+        settle(&app, "tasks", expected).await;
+        stop(&app).await;
+        assert_eq!(entries.try_recv().is_ok(), stalls == 1);
+    }
+}
+
+#[tokio::test]
+async fn a_running_application_adds_a_schedule_that_its_job_ends() {
+    let test = "runtime-schedule";
+    let mut entries = listen(test);
+    let app = application(test, tasks);
+    let bullmq = app.resolve::<Bullmq>().await;
+    start(&app).await;
+    let next_run = async |id: &str| {
+        let queue = bullmq.queue("tasks").await.unwrap();
+        let scheduler = queue.get_job_scheduler(id).await.unwrap();
+        scheduler.map(|scheduler| scheduler.next.unwrap())
+    };
+    let hourly = async |repeat| {
+        let job = task(test, "hourly", Act::Finish);
+        bullmq.schedule("hourly", job, repeat).await
+    };
+    hourly(Repeat::every(1.hours())).await.unwrap();
+    let planned = next_run("hourly").await;
+    assert!(planned.is_some());
+    sleep(Duration::from_millis(50)).await;
+    hourly(Repeat::every(1.hours())).await.unwrap();
+    assert_eq!(next_run("hourly").await, planned);
+    hourly(Repeat::every(2.hours())).await.unwrap();
+    assert_ne!(next_run("hourly").await, planned);
+    bullmq.unschedule("tasks", "hourly").await.unwrap();
+    assert_eq!(next_run("hourly").await, None);
+    let refused = hourly(Repeat::every(0.seconds())).await.unwrap_err();
+    assert!(matches!(refused, Error::ZeroInterval { .. }), "{refused:?}");
+    let every = Repeat::every(1.hours());
+    let unknown = bullmq.schedule("sweep", Sweep {}, every).await.unwrap_err();
+    assert!(matches!(unknown, Error::UnknownJob { .. }), "{unknown:?}");
+
+    let once = task(test, "once", Act::Unschedule);
+    let soon = Repeat::every(300.milliseconds());
+    bullmq.schedule("once", once, soon).await.unwrap();
+    expect(&mut entries, "once").await;
+    settle(&app, "tasks", [1, 0, 0, 0]).await;
+    assert_eq!(next_run("once").await, None);
+    sleep(Duration::from_millis(700)).await;
+    stop(&app).await;
+    assert!(entries.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn a_schedule_keeps_the_options_of_its_job_and_is_not_written_again() {
+    #[derive(Serialize, Deserialize)]
+    struct Newest {}
+
+    impl Job for Newest {
+        const NAME: &'static str = "newest";
+        fn options() -> JobOptions {
+            JobOptions::new()
+                .queue("tasks")
+                .backoff([1.seconds()])
+                .lifo()
+        }
+        #[expect(
+            clippy::unused_async_trait_impl,
+            reason = "this job has nothing to await"
+        )]
+        async fn handle(self, _: &Attempt) -> laravel::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[derive(Serialize, Deserialize)]
+    struct Urgent {}
+
+    impl Job for Urgent {
+        const NAME: &'static str = "urgent";
+        fn options() -> JobOptions {
+            JobOptions::new()
+                .queue("tasks")
+                .backoff([1.seconds(), 5.seconds()])
+                .priority(3)
+        }
+        #[expect(
+            clippy::unused_async_trait_impl,
+            reason = "this job has nothing to await"
+        )]
+        async fn handle(self, _: &Attempt) -> laravel::Result<()> {
+            Ok(())
+        }
+    }
+
+    let configure = |queues: &mut Queues| {
+        queues.schedule("newest", Newest {}, Repeat::every(1.hours()));
+        queues.schedule("urgent", Urgent {}, Repeat::every(1.hours()));
+    };
+    let mut stored = Vec::new();
+    for _ in 0..2 {
+        let app = application("schedule-options", configure);
+        start(&app).await;
+        let queue = app.resolve::<Bullmq>().await.queue("tasks").await.unwrap();
+        let mut jobs = queue.get_delayed(0, -1).await.unwrap();
+        jobs.sort_by(|a, b| a.name().cmp(b.name()));
+        assert_eq!(jobs[1].priority(), 3);
+        stored.push(jobs.iter().map(bullmq::Job::timestamp).collect::<Vec<_>>());
+        stop(&app).await;
+        sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(stored[0], stored[1]);
+}
+
+/// The ids on one page of the queue `tasks`.
+async fn page(bullmq: &Bullmq, state: JobState, page: Range<usize>) -> Vec<String> {
+    let jobs = bullmq.jobs("tasks", state, page).await.unwrap();
+
+    jobs.iter().map(|job| job.id().to_owned()).collect()
+}
+
+#[tokio::test]
+async fn a_stored_job_is_found_and_moved_by_its_id() {
+    let test = "stored";
+    let mut entries = listen(test);
+    let app = application(test, tasks);
+    let bullmq = app.resolve::<Bullmq>().await;
+    app.scope(async || {
+        let dispatch = |name| task(test, name, Act::Finish).dispatch().id(name);
+        dispatch("first").await.unwrap();
+        dispatch("second").await.unwrap();
+        dispatch("low").priority(9).await.unwrap();
+        dispatch("high").priority(2).await.unwrap();
+        dispatch("soon").delay(1.hours()).await.unwrap();
+        dispatch("later").delay(2.hours()).await.unwrap();
+    })
+    .await;
+    let found = bullmq.find("tasks", "later").await.unwrap().unwrap();
+    assert_eq!(found.data()["name"], "later");
+    for (id, state) in [
+        ("first", Some(JobState::Pending)),
+        ("high", Some(JobState::Pending)),
+        ("later", Some(JobState::Delayed)),
+        ("missing", None),
+    ] {
+        assert_eq!(bullmq.state("tasks", id).await.unwrap(), state, "{id}");
+    }
+    assert!(bullmq.find("tasks", "missing").await.unwrap().is_none());
+
+    for paused in [false, true] {
+        if paused {
+            bullmq.pause("tasks").await.unwrap();
+        }
+        for (range, expected) in [
+            (0..10, &["first", "second", "high", "low"][..]),
+            (1..3, &["second", "high"]),
+            (3..10, &["low"]),
+            (4..10, &[]),
+            (2..2, &[]),
+        ] {
+            let ids = page(&bullmq, JobState::Pending, range.clone()).await;
+            assert_eq!(ids, expected, "{range:?} of a queue with paused = {paused}");
+        }
+    }
+    bullmq.resume("tasks").await.unwrap();
+    assert_eq!(page(&bullmq, JobState::Delayed, 1..2).await, ["later"]);
+
+    let prioritize = async |id, priority| bullmq.prioritize("tasks", id, priority).await.unwrap();
+    assert!(prioritize("low", 1).await);
+    assert!(prioritize("first", 5).await);
+    assert!(!prioritize("missing", 5).await);
+    assert_eq!(
+        page(&bullmq, JobState::Pending, 0..10).await,
+        ["second", "low", "high", "first"]
+    );
+    let reschedule = async |id, delay: Duration| {
+        let rescheduled = bullmq.reschedule("tasks", id, delay).await;
+        rescheduled.unwrap()
+    };
+    assert!(reschedule("later", Duration::from_mins(30)).await);
+    assert!(!reschedule("first", Duration::ZERO).await);
+    assert!(!reschedule("missing", Duration::ZERO).await);
+    assert_eq!(
+        page(&bullmq, JobState::Delayed, 0..10).await,
+        ["later", "soon"]
+    );
+
+    start(&app).await;
+    for name in ["second", "low", "high", "first"] {
+        expect(&mut entries, name).await;
+    }
+    assert!(reschedule("soon", Duration::ZERO).await);
+    expect(&mut entries, "soon").await;
+    settle(&app, "tasks", [5, 0, 0, 1]).await;
+    stop(&app).await;
+    assert_eq!(
+        page(&bullmq, JobState::Completed, 0..2).await,
+        ["soon", "first"]
+    );
+    assert_eq!(page(&bullmq, JobState::Completed, 4..9).await, ["second"]);
+    assert!(!bullmq.retry("tasks", "first").await.unwrap());
+    assert!(!bullmq.retry("tasks", "missing").await.unwrap());
+}
+
+#[tokio::test]
+async fn a_finished_job_shows_what_it_did_until_it_is_pruned() {
+    let test = "finished";
+    let mut entries = listen(test);
+    let app = application(test, |queues| {
+        queues.job::<Task>();
+        queues.queue("tasks").keep_completed(2).keep_failed(1);
+    });
+    let bullmq = app.resolve::<Bullmq>().await;
+    start(&app).await;
+    app.scope(async || {
+        for (name, act) in [
+            ("one", Act::Finish),
+            ("bad", Act::Fail),
+            ("two", Act::Finish),
+            ("worse", Act::Fail),
+            ("three", Act::Report),
+        ] {
+            task(test, name, act).dispatch().id(name).await.unwrap();
+            expect(&mut entries, name).await;
+        }
+    })
+    .await;
+    settle(&app, "tasks", [2, 1, 0, 0]).await;
+    assert_eq!(
+        page(&bullmq, JobState::Completed, 0..9).await,
+        ["three", "two"]
+    );
+    assert_eq!(page(&bullmq, JobState::Failed, 0..9).await, ["worse"]);
+    assert_eq!(bullmq.sizes("tasks").await.unwrap().completed, 2);
+
+    let done = bullmq.find("tasks", "three").await.unwrap().unwrap();
+    assert_eq!(done.returnvalue(), "\"done\"");
+    assert_eq!(serde_json::to_value(done.progress()).unwrap(), 50.0);
+    assert_eq!(
+        bullmq.logs("tasks", "three").await.unwrap(),
+        ["began", "ended"]
+    );
+    let unlogged = bullmq.logs("tasks", "two").await.unwrap();
+    assert_eq!(unlogged, Vec::<String>::new());
+
+    assert!(bullmq.retry("tasks", "worse").await.unwrap());
+    expect(&mut entries, "worse").await;
+    settle(&app, "tasks", [2, 1, 0, 0]).await;
+
+    let completed = async |age: Duration| bullmq.prune_completed("tasks", age).await.unwrap();
+    assert_eq!(completed(Duration::from_hours(1)).await, 0);
+    assert_eq!(bullmq.prune_failed("tasks", 0.seconds()).await.unwrap(), 1);
+    settle(&app, "tasks", [2, 0, 0, 0]).await;
+    assert_eq!(completed(Duration::ZERO).await, 2);
+    settle(&app, "tasks", [0, 0, 0, 0]).await;
+    stop(&app).await;
+}
+
+#[tokio::test]
+async fn a_duplicate_runs_after_the_rule_for_it_is_forgotten() {
+    let test = "forget";
+    let app = application(test, tasks);
+    let bullmq = app.resolve::<Bullmq>().await;
+    let dispatch = async |name| {
+        let job = task(test, name, Act::Finish).dispatch();
+        job.unique().delay(1.hours()).await.unwrap();
+        bullmq.sizes("tasks").await.unwrap().delayed
+    };
+    let forget = async |name| {
+        let job = task(test, name, Act::Finish);
+        bullmq.forget_duplicates(&job).await.unwrap()
+    };
+    app.scope(async || {
+        assert!(!forget("card").await);
+        assert_eq!(dispatch("card").await, 1);
+        assert!(!forget("board").await);
+        assert_eq!(dispatch("card").await, 1);
+        assert!(forget("card").await);
+        assert_eq!(dispatch("card").await, 2);
+        assert_eq!(dispatch("card").await, 2);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn an_obliterated_queue_stops_its_jobs_and_keeps_its_registration() {
+    let test = "obliterate";
+    let mut entries = listen(test);
+    let app = application(test, move |queues| {
+        queues
+            .schedule("hourly", render(test, 9, 9), Repeat::every(1.hours()))
+            .limit(5);
+        queues
+            .queue("cards")
+            .lock_for(1.seconds())
+            .global_concurrency(1)
+            .rate_limit(100, 1.seconds());
+    });
+    let bullmq = app.resolve::<Bullmq>().await;
+    start(&app).await;
+    app.scope(async || {
+        let dispatch = |card| render(test, card, card).dispatch();
+        dispatch(1).delay(0.seconds()).id("card").await.unwrap();
+        expect(&mut entries, "start 1").await;
+        dispatch(2).delay(0.seconds()).await.unwrap();
+        dispatch(3).delay(1.hours()).await.unwrap();
+        bullmq
+            .schedule("extra", render(test, 4, 4), Repeat::every(1.hours()))
+            .await
+            .unwrap();
+        bullmq.pause("cards").await.unwrap();
+
+        bullmq.obliterate("cards").await.unwrap();
+        sleep(Duration::from_millis(1500)).await;
+        assert!(entries.try_recv().is_err(), "the running job was stopped");
+        assert!(bullmq.find("cards", "card").await.unwrap().is_none());
+        assert_eq!(counts(&app, "cards").await, [0, 0, 0, 1]);
+        assert!(!bullmq.is_paused("cards").await.unwrap());
+        let schedules = bullmq.schedules("cards").await.unwrap();
+        let [hourly] = schedules.as_slice() else {
+            panic!("{schedules:?}");
+        };
+        assert_eq!((hourly.key.as_str(), hourly.limit), ("hourly", Some(5)));
+        let queue = bullmq.queue("cards").await.unwrap();
+        assert_eq!(queue.get_global_concurrency().await.unwrap(), Some(1));
+        assert_eq!(
+            queue.get_global_rate_limit().await.unwrap(),
+            Some((100, 1000))
+        );
+
+        dispatch(5).delay(0.seconds()).await.unwrap();
+        expect(&mut entries, "start 5").await;
+        expect(&mut entries, "end 5").await;
+    })
+    .await;
+    stop(&app).await;
+}
+
+#[tokio::test]
+async fn an_obliterated_queue_forgets_its_waiting_parents_and_leaves_their_children() {
+    let test = "obliterate-parent";
+    let mut entries = listen(test);
+    let app = application(test, |queues| {
+        flows(queues);
+        queues.queue("top").rate_limit(1, 1.seconds());
+    });
+    let bullmq = app.resolve::<Bullmq>().await;
+    start(&app).await;
+    app.scope(async || {
+        let child = Leaf(step(test, "child")).dispatch().delay(1.hours());
+        let parent = Top(step(test, "parent")).dispatch();
+        parent.after(child.id("child")).await.unwrap();
+        let queue = bullmq.queue("top").await.unwrap();
+        queue.rate_limit(3_600_000).await.unwrap();
+
+        bullmq.obliterate("top").await.unwrap();
+        assert_eq!(bullmq.sizes("top").await.unwrap().waiting_children, 0);
+        let hold = queue.get_rate_limit_ttl(Some(1)).await.unwrap();
+        assert!(hold <= 0, "{hold}");
+        let run = bullmq.reschedule("leaves", "child", 0.seconds()).await;
+        assert!(run.unwrap());
+        for what in ["start child", "end child"] {
+            expect(&mut entries, what).await;
+        }
+        settle(&app, "leaves", [1, 0, 0, 0]).await;
+        settle(&app, "top", [0, 0, 0, 0]).await;
+    })
+    .await;
+    stop(&app).await;
+    assert!(entries.try_recv().is_err());
+}
+
+/// Leaves the schedule without its planned run, as a crash between two runs does.
+async fn lose_the_next_run(queue: &bullmq::Queue, schedule: &str) {
+    let scheduler = queue.get_job_scheduler(schedule).await.unwrap().unwrap();
+    let id = format!("repeat:{schedule}:{}", scheduler.next.unwrap());
+    let redis = redis::Client::open(redis()).unwrap();
+    let mut redis = redis.get_multiplexed_async_connection().await.unwrap();
+    let removed: usize = redis.zrem(queue.keys().delayed(), &id).await.unwrap();
+    let deleted: usize = redis.del(queue.keys().job_key(&id)).await.unwrap();
+    assert_eq!((removed, deleted), (1, 1));
+}
+
+#[tokio::test]
+async fn a_schedule_ends_after_its_limit_also_when_a_run_was_lost() {
+    let test = "schedule-limit";
+    let mut entries = listen(test);
+    let plan = move |queues: &mut Queues| {
+        let second = Repeat::every(1.seconds());
+        queues
+            .schedule("few", task(test, "few", Act::Finish), second)
+            .limit(3);
+    };
+    let app = application(test, plan);
+    let bullmq = app.resolve::<Bullmq>().await;
+    start(&app).await;
+    expect(&mut entries, "few").await;
+    settle(&app, "tasks", [1, 0, 0, 1]).await;
+    lose_the_next_run(&bullmq.queue("tasks").await.unwrap(), "few").await;
+    start(&app).await;
+    expect(&mut entries, "few").await;
+    expect(&mut entries, "few").await;
+    settle(&app, "tasks", [3, 0, 0, 0]).await;
+    start(&app).await;
+    stop(&app).await;
+
+    let restarted = application(test, plan);
+    let bullmq = restarted.resolve::<Bullmq>().await;
+    start(&restarted).await;
+    sleep(Duration::from_millis(1500)).await;
+    assert!(entries.try_recv().is_err(), "the limit holds after a start");
+
+    let few = |limit| {
+        let second = Repeat::every(1.seconds());
+        let job = task(test, "few", Act::Finish);
+        bullmq.schedule("few", job, second).limit(limit)
+    };
+    few(3).await.unwrap();
+    sleep(Duration::from_millis(1500)).await;
+    assert!(entries.try_recv().is_err(), "the same settings do nothing");
+    few(1).await.unwrap();
+    expect(&mut entries, "few").await;
+    sleep(Duration::from_millis(1500)).await;
+    assert!(entries.try_recv().is_err(), "the count started again");
+    let refused = few(0).await.unwrap_err();
+    assert!(matches!(refused, Error::NoRuns { .. }), "{refused:?}");
+    stop(&restarted).await;
+}
+
+/// `BullMQ` plans the next run after the last one ended, so a crash can come between the two.
+#[tokio::test]
+async fn a_run_that_ended_without_a_next_one_is_not_repeated() {
+    let test = "schedule-crash";
+    let mut entries = listen(test);
+    let app = application(test, move |queues| {
+        let second = Repeat::every(1.seconds());
+        queues
+            .schedule("few", task(test, "few", Act::Finish), second)
+            .limit(2);
+    });
+    let bullmq = app.resolve::<Bullmq>().await;
+    start(&app).await;
+    expect(&mut entries, "few").await;
+    settle(&app, "tasks", [1, 0, 0, 1]).await;
+    let queue = bullmq.queue("tasks").await.unwrap();
+    lose_the_next_run(&queue, "few").await;
+    let ended = page(&bullmq, JobState::Completed, 0..1).await.remove(0);
+    let ended: u64 = ended.rsplit(':').next().unwrap().parse().unwrap();
+    let redis = redis::Client::open(redis()).unwrap();
+    let mut redis = redis.get_multiplexed_async_connection().await.unwrap();
+    let schedules = queue.keys().repeat();
+    let _: usize = redis.zadd(&schedules, "few", ended).await.unwrap();
+    let _: usize = redis
+        .hset(format!("{schedules}:few"), "ic", 1)
+        .await
+        .unwrap();
+
+    start(&app).await;
+    expect(&mut entries, "few").await;
+    settle(&app, "tasks", [2, 0, 0, 0]).await;
+    let schedules = bullmq.schedules("tasks").await.unwrap();
+    assert_eq!(schedules[0].iteration_count, 2);
+    start(&app).await;
+    sleep(Duration::from_millis(1500)).await;
+    stop(&app).await;
+    assert!(
+        entries.try_recv().is_err(),
+        "the limit counts the first run"
+    );
+}
+
+#[tokio::test]
+async fn a_schedule_plans_its_runs_between_its_dates() {
+    let test = "schedule-dates";
+    let mut entries = listen(test);
+    let app = application(test, tasks);
+    let bullmq = app.resolve::<Bullmq>().await;
+    start(&app).await;
+    let next_run = async || {
+        let schedules = bullmq.schedules("tasks").await.unwrap();
+        let planned = schedules.iter().find(|schedule| schedule.key == "dated");
+        planned.and_then(|schedule| schedule.next)
+    };
+    let millis = |time: Timestamp| u64::try_from(time.as_millisecond()).unwrap();
+    let dated = |repeat| bullmq.schedule("dated", task(test, "dated", Act::Finish), repeat);
+    let midnight = || Repeat::cron("0 0 * * *".parse().unwrap(), Tz::UTC);
+    let first = "2100-01-01T00:00:00Z".parse::<Timestamp>().unwrap();
+    let second = "2100-01-02T00:00:00Z".parse::<Timestamp>().unwrap();
+
+    for _ in 0..2 {
+        dated(midnight()).from(first).await.unwrap();
+        assert_eq!(next_run().await, Some(millis(first)), "a match at the date");
+    }
+    let past = first + 1.seconds();
+    dated(midnight()).from(past).await.unwrap();
+    assert_eq!(next_run().await, Some(millis(second)));
+    dated(midnight()).await.unwrap();
+    assert!(next_run().await.unwrap() < millis(first), "without a date");
+
+    let hourly = || Repeat::every(1.hours());
+    for _ in 0..2 {
+        dated(hourly()).from(first).await.unwrap();
+        assert_eq!(next_run().await, Some(millis(first)));
+    }
+    dated(hourly()).from(second).await.unwrap();
+    assert_eq!(next_run().await, Some(millis(second)));
+    dated(hourly()).await.unwrap();
+    assert!(next_run().await.unwrap() < millis(first), "without a date");
+    settle(&app, "tasks", [0, 0, 0, 1]).await;
+
+    let end = Timestamp::now() + 1500.milliseconds();
+    let soon = Repeat::every(600.milliseconds());
+    dated(soon.clone()).until(end).await.unwrap();
+    expect(&mut entries, "dated").await;
+    expect(&mut entries, "dated").await;
+    sleep(Duration::from_millis(1500)).await;
+    assert!(entries.try_recv().is_err(), "no run after the end");
+    dated(soon).until(end).await.unwrap();
+    assert_eq!(next_run().await, None, "an ended schedule is removed");
+    stop(&app).await;
+}
+
+/// Adds its children during its first run, one with a known name after that has finished, and logs what it knows about them in each run.
+#[derive(Serialize, Deserialize)]
+struct Order {
+    test: String,
+    ignores: bool,
+    children: Vec<(String, Act)>,
+}
+
+impl Job for Order {
+    const NAME: &'static str = "order";
+    async fn handle(self, attempt: &Attempt) -> laravel::Result<()> {
+        let results: Vec<String> = attempt.child_results().await?;
+        let failures = attempt.child_failures().await?;
+        let known = format!("order {} {failures:?}", results.len());
+        log(&self.test, known, attempt.number());
+        if attempt.job().attempts_started() == 1 {
+            let bullmq = laravel::resolve::<Bullmq>().await?;
+            for (name, act) in &self.children {
+                while let Some(JobState::Pending | JobState::Reserved) =
+                    bullmq.state("tasks", name).await?
+                {
+                    sleep(Duration::from_millis(10)).await;
+                }
+                let child = task(&self.test, name, *act).dispatch().id(name);
+                if self.ignores {
+                    attempt.after_any(child).await?;
+                } else {
+                    attempt.after(child).await?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn a_job_runs_again_after_the_children_that_it_added() {
+    let test = "added-children";
+    let mut entries = listen(test);
+    let app = application(test, |queues| {
+        queues.job::<Order>().job::<Task>();
+    });
+    start(&app).await;
+    let order = async |ignores, children: &[(&str, Act)]| {
+        let children = children.iter().map(|(name, act)| ((*name).into(), *act));
+        let order = Order {
+            test: test.into(),
+            ignores,
+            children: children.collect(),
+        };
+        app.scope(async || order.dispatch().id("order").await.unwrap())
+            .await;
+    };
+    let (pack, send) = (("pack", Act::Report), ("send", Act::Report));
+    order(false, &[pack, send, pack]).await;
+    for what in ["order 0 []", "pack", "send"] {
+        expect(&mut entries, what).await;
+    }
+    let again = next(&mut entries).await;
+    assert_eq!((again.0.as_str(), again.1), ("order 2 []", 1));
+    settle(&app, "default", [1, 0, 0, 0]).await;
+
+    let bullmq = app.resolve::<Bullmq>().await;
+    assert!(bullmq.remove("default", "order").await.unwrap());
+    order(true, &[("pack", Act::Fail), ("pack", Act::Fail)]).await;
+    for what in ["order 0 []", "pack", "order 0 [\"refused\"]"] {
+        expect(&mut entries, what).await;
+    }
+    settle(&app, "default", [1, 0, 0, 0]).await;
+
+    assert!(bullmq.remove("default", "order").await.unwrap());
+    order(false, &[("pack", Act::Fail)]).await;
+    for what in ["order 0 []", "pack"] {
+        expect(&mut entries, what).await;
+    }
+    settle(&app, "default", [0, 1, 0, 0]).await;
+    let flow = bullmq.flow("default", "order").await.unwrap().unwrap();
+    assert!(flow.children.is_none(), "without the one that failed it");
+
+    app.scope(async || {
+        let stray = task(test, "stray", Act::Fail).dispatch().id("stray");
+        stray.await.unwrap();
+    })
+    .await;
+    expect(&mut entries, "stray").await;
+    while bullmq.state("tasks", "stray").await.unwrap() != Some(JobState::Failed) {
+        sleep(Duration::from_millis(10)).await;
+    }
+    assert!(bullmq.remove("default", "order").await.unwrap());
+    order(true, &[("stray", Act::Fail)]).await;
+    expect(&mut entries, "order 0 []").await;
+    settle(&app, "default", [0, 1, 0, 0]).await;
+    let refused = bullmq.find("default", "order").await.unwrap().unwrap();
+    assert_eq!(
+        refused.failed_reason(),
+        "the id `stray` on the queue `tasks` belongs to another job"
+    );
+
+    app.scope(async || {
+        let stray = || task(test, "stray", Act::Fail).dispatch().id("stray");
+        let flow = |id: &str| task(test, "flow", Act::Finish).dispatch().id(id);
+        let refused = flow("flow").after_any(stray()).await;
+        assert!(matches!(refused, Err(Error::TakenId { .. })), "{refused:?}");
+        assert!(bullmq.find("tasks", "flow").await.unwrap().is_none());
+
+        let child = || task(test, "child", Act::Finish).dispatch().id("child");
+        for _ in 0..2 {
+            flow("flow").after(child()).await.unwrap();
+        }
+        for what in ["child", "flow"] {
+            expect(&mut entries, what).await;
+        }
+        flow("flow").after(child()).await.unwrap();
+        let other = flow("other").after(child()).await;
+        assert!(matches!(other, Err(Error::TakenId { .. })), "{other:?}");
+    })
+    .await;
+    stop(&app).await;
+    assert!(entries.try_recv().is_err());
+}
+
+/// The URL of a Redis that only talks TLS with clients that show a certificate of this authority.
+async fn over_tls(authority: &CertifiedIssuer<'_, KeyPair>) -> String {
+    let (listener, url, address) = in_front_of_redis().await;
+    let key = KeyPair::generate().unwrap();
+    let certificate = CertificateParams::new(["127.0.0.1".to_owned()]).unwrap();
+    let certificate = certificate.signed_by(&key, authority).unwrap();
+    let mut roots = RootCertStore::empty();
+    roots.add(authority.der().clone()).unwrap();
+    let provider = Arc::new(aws_lc_rs::default_provider());
+    let clients = WebPkiClientVerifier::builder_with_provider(roots.into(), provider.clone());
+    let config = ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_client_cert_verifier(clients.build().unwrap())
+        .with_single_cert(
+            vec![certificate.der().clone()],
+            PrivateKeyDer::try_from(key.serialize_der()).unwrap(),
+        )
+        .unwrap();
+    let acceptor = TlsAcceptor::from(Arc::new(config));
+    tokio::spawn(async move {
+        while let Ok((client, _)) = listener.accept().await {
+            let (acceptor, address) = (acceptor.clone(), address.clone());
+            tokio::spawn(async move {
+                let Ok(mut client) = acceptor.accept(client).await else {
+                    return;
+                };
+                let mut server = TcpStream::connect(address).await.unwrap();
+                let _ = copy_bidirectional(&mut client, &mut server).await;
+            });
+        }
+    });
+
+    url
+}
+
+#[tokio::test]
+async fn a_connection_over_tls_uses_the_configured_certificates() {
+    let test = "tls";
+    let mut entries = listen(test);
+    let mut authority = CertificateParams::default();
+    authority.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    let authority = CertifiedIssuer::self_signed(authority, KeyPair::generate().unwrap()).unwrap();
+    let key = KeyPair::generate().unwrap();
+    let certificate = CertificateParams::default().signed_by(&key, &authority);
+    let file = |name: &str, text: String| {
+        let path = format!("{}/tls-{name}.pem", env!("CARGO_TARGET_TMPDIR"));
+        std::fs::write(&path, text).unwrap();
+        path
+    };
+    let ca = file("ca", authority.pem());
+    let cert = file("cert", certificate.unwrap().pem());
+    let key = file("key", key.serialize_pem());
+    let url = over_tls(&authority).await;
+    let secure = url.replacen("redis:", "rediss:", 1);
+
+    let settings = [
+        ("REDIS_URL", url.as_str()),
+        ("REDIS_TLS_CA", &ca),
+        ("REDIS_TLS_CERT", &cert),
+        ("REDIS_TLS_KEY", &key),
+    ];
+    let app = application_with(&settings, test, tasks);
+    start(&app).await;
+    app.scope(async || task(test, "sealed", Act::Finish).dispatch().await.unwrap())
+        .await;
+    expect(&mut entries, "sealed").await;
+    settle(&app, "tasks", [1, 0, 0, 0]).await;
+    stop(&app).await;
+
+    for incomplete in [
+        &[("REDIS_URL", secure.as_str())][..],
+        &[("REDIS_URL", &secure), ("REDIS_TLS_CA", &ca)],
+        &[
+            ("REDIS_URL", &secure),
+            ("REDIS_TLS_CERT", &cert),
+            ("REDIS_TLS_KEY", &key),
+        ],
+    ] {
+        let mut settings = vec![("QUEUE_REDIS_TIMEOUT", "1s")];
+        settings.extend(incomplete);
+        let app = application_with(&settings, test, tasks);
+        let refused = app.resolve::<Bullmq>().await.sizes("tasks").await;
+        assert!(refused.is_err(), "{incomplete:?}");
+    }
+}
+
+/// Runs as soon as a child fails, and then removes the others or waits for them.
+#[derive(Serialize, Deserialize)]
+struct Watch {
+    test: String,
+    cancels: bool,
+}
+
+impl Job for Watch {
+    const NAME: &'static str = "watch";
+    async fn handle(self, attempt: &Attempt) -> laravel::Result<()> {
+        let failures = attempt.child_failures().await?;
+        log(&self.test, format!("watch {failures:?}"), 0);
+        if self.cancels {
+            attempt.cancel_children().await?;
+        }
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn a_parent_runs_at_once_when_a_child_fails_and_waits_for_the_others_or_removes_them() {
+    let test = "unless-failed";
+    let mut entries = listen(test);
+    let app = application(test, |queues| {
+        queues.job::<Watch>().job::<Task>();
+    });
+    let bullmq = app.resolve::<Bullmq>().await;
+    start(&app).await;
+    let watch = async |cancels| {
+        let watch = Watch {
+            test: test.into(),
+            cancels,
+        };
+        let bad = task(test, "bad", Act::Fail).dispatch();
+        let late = task(test, "late", Act::Finish).dispatch().delay(1.hours());
+        app.scope(async || {
+            watch
+                .dispatch()
+                .id("watch")
+                .after_unless_failed(bad.id("bad"))
+                .after_unless_failed(late.id("late"))
+                .await
+                .unwrap();
+        })
+        .await;
+    };
+    watch(false).await;
+    expect(&mut entries, "bad").await;
+    expect(&mut entries, "watch [\"refused\"]").await;
+    let began = Instant::now();
+    while bullmq.state("default", "watch").await.unwrap() != Some(JobState::WaitingChildren) {
+        assert!(began.elapsed() < Duration::from_secs(5));
+        sleep(Duration::from_millis(20)).await;
+    }
+    let flow = bullmq.flow("default", "watch").await.unwrap().unwrap();
+    let children = flow.children.iter().flatten();
+    let children: Vec<_> = children.map(|child| child.job.id()).collect();
+    assert_eq!(children, ["late", "bad"]);
+    assert!(bullmq.flow("default", "none").await.unwrap().is_none());
+    assert!(
+        bullmq
+            .reschedule("tasks", "late", 0.seconds())
+            .await
+            .unwrap()
+    );
+    expect(&mut entries, "late").await;
+    expect(&mut entries, "watch [\"refused\"]").await;
+    settle(&app, "default", [1, 0, 0, 0]).await;
+
+    assert!(bullmq.remove("default", "watch").await.unwrap());
+    assert_eq!(bullmq.state("tasks", "bad").await.unwrap(), None);
+    watch(true).await;
+    expect(&mut entries, "bad").await;
+    expect(&mut entries, "watch [\"refused\"]").await;
+    settle(&app, "default", [1, 0, 0, 0]).await;
+    assert_eq!(bullmq.state("tasks", "late").await.unwrap(), None);
+    stop(&app).await;
+    assert!(entries.try_recv().is_err());
 }

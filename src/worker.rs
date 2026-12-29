@@ -1,15 +1,18 @@
 use std::collections::HashMap;
+use std::future::ready;
 use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 use std::time::Duration;
 
-use bullmq::worker::WorkerEvent;
+use bullmq::worker::{CancellationToken, WorkerEvent};
 use bullmq::{Worker, WorkerOptions};
 use futures::FutureExt;
 use laravel_core::context::Internals;
+use serde_json::Value;
 use tokio::sync::watch;
 use tokio::time::{Instant, sleep, sleep_until, timeout, timeout_at};
 
+use crate::job::{Backoff, End};
 #[cfg(feature = "metrics")]
 use crate::metrics;
 #[cfg(feature = "opentelemetry")]
@@ -21,6 +24,7 @@ impl Bullmq {
         &self,
         name: &'static str,
         limits: &QueueOptions,
+        replaced: CancellationToken,
     ) -> Result<Worker, Error> {
         let context = manager::context()?;
         let (stopping, lock) = (self.stopping.clone(), limits.lock);
@@ -37,6 +41,7 @@ impl Bullmq {
         );
         let processor = move |job: bullmq::Job, _| {
             let mut drain = drain.subscribe();
+            let replaced = replaced.clone();
             let run = handlers.get(job.name()).copied();
             // TODO: @cenk1cenk2 drop laravel-rust-core once laravel-rust can open a new context publicly
             let context = context.of_application();
@@ -45,6 +50,9 @@ impl Bullmq {
             let metrics = metrics.clone();
 
             async move {
+                if is_after_the_end(&job) {
+                    return Ok(Value::Null);
+                }
                 let Some(run) = run else {
                     let job = job.name().to_owned();
                     let error = Error::UnhandledJob { job };
@@ -53,6 +61,7 @@ impl Bullmq {
                 let renewed = tokio::select! {
                     biased;
                     () = expired(&mut drain, Duration::ZERO) => return Err(release(&job, Duration::ZERO, &mut drain).await),
+                    () = replaced.cancelled() => return Err(bullmq::Error::Delayed),
                     result = timeout(lock / 3, renew(&job, lock)) => result,
                 };
                 let Ok(Ok(deadline)) = renewed else {
@@ -76,11 +85,15 @@ impl Bullmq {
                             attempt.release(Duration::ZERO);
                             Some(Ok(()))
                         }
+                        // An old primary of the Sentinels can still renew the lock while the job runs on the new one.
+                        () = replaced.cancelled() => None,
                         result = AssertUnwindSafe(context.run_work(run(job.data().clone(), Arc::clone(&attempt)))).catch_unwind() => Some(result.unwrap_or_else(|_| Err(Error::Panicked.into()))),
                         () = lost(&job, lock, deadline) => None,
                     };
+                    let end =
+                        behind_children(attempt.end(result), &job, &attempt, &mut drain).await;
                     #[cfg(any(feature = "metrics", feature = "opentelemetry"))]
-                    let outcome = Outcome::of(result.as_ref(), &attempt);
+                    let outcome = Outcome::from(&end);
                     #[cfg(feature = "metrics")]
                     {
                         let (queue, job_name) = (name, job.name().to_owned());
@@ -101,9 +114,9 @@ impl Bullmq {
                             .inc();
                     }
                     #[cfg(feature = "opentelemetry")]
-                    trace::end(outcome, result.as_ref());
-                    match (result, attempt.released()) {
-                        (None, _) => {
+                    trace::end(outcome, &end);
+                    match end {
+                        End::Lost => {
                             tracing::error!(
                                 queue = name,
                                 job = job.name(),
@@ -112,12 +125,18 @@ impl Bullmq {
                             );
                             Err(bullmq::Error::Delayed)
                         }
-                        (Some(Ok(())), None) => Ok(serde_json::Value::Null),
-                        (Some(Ok(())), Some(wait)) => Err(release(&job, wait, &mut drain).await),
-                        (Some(Err(error)), _) => {
+                        End::Complete(result) => Ok(result),
+                        End::Wait => Err(bullmq::Error::WaitingChildren),
+                        End::Release(wait) => Err(release(&job, wait, &mut drain).await),
+                        End::Retry(error) => {
                             let error = format!("{error:#}");
-                            tracing::error!(queue = name, job = job.name(), id = job.id(), attempt = attempt.number(), last = attempt.is_last(), %error, "The job failed.");
+                            tracing::error!(queue = name, job = job.name(), id = job.id(), attempt = attempt.number(), last = false, %error, "The job failed.");
                             Err(bullmq::Error::ProcessingError(error))
+                        }
+                        End::Fail(error) => {
+                            let error = format!("{error:#}");
+                            tracing::error!(queue = name, job = job.name(), id = job.id(), attempt = attempt.number(), last = true, %error, "The job failed.");
+                            Err(bullmq::Error::Unrecoverable(error))
                         }
                     }
                 };
@@ -127,16 +146,22 @@ impl Bullmq {
                 work.await
             }
         };
+        let retention = self.retention(name);
         let options = WorkerOptions {
-            connection: self.connection(),
+            connection: self.connection.server().await?.options.clone(),
             prefix: self.config.prefix.clone(),
             concurrency: usize::try_from(limits.concurrency).unwrap_or(usize::MAX),
             lock_duration: millis(lock),
             stalled_interval: millis(lock),
             skip_lock_renewal: true,
             autorun: false,
-            remove_on_complete: Some(manager::keep(*self.config.retention_completed)),
-            remove_on_fail: Some(manager::keep(*self.config.retention_failed)),
+            max_stalled_count: limits.max_stalls,
+            max_started_attempts: limits.max_starts,
+            backoff_strategy: Some(Arc::new(|attempt, strategy, _, _| {
+                Box::pin(ready(Backoff::listed(strategy, attempt).unwrap_or(0)))
+            })),
+            remove_on_complete: Some(retention.completed),
+            remove_on_fail: Some(retention.failed),
             ..Default::default()
         };
 
@@ -161,14 +186,14 @@ pub(crate) enum Outcome {
 }
 
 #[cfg(any(feature = "metrics", feature = "opentelemetry"))]
-impl Outcome {
-    fn of(result: Option<&laravel::Result<()>>, attempt: &Attempt) -> Self {
-        match result {
-            None => Self::Lost,
-            Some(Ok(())) if attempt.released().is_some() => Self::Released,
-            Some(Ok(())) => Self::Completed,
-            Some(Err(_)) if attempt.is_last() => Self::Failed,
-            Some(Err(_)) => Self::Retried,
+impl From<&End> for Outcome {
+    fn from(end: &End) -> Self {
+        match end {
+            End::Complete(_) => Self::Completed,
+            End::Release(_) | End::Wait => Self::Released,
+            End::Retry(_) => Self::Retried,
+            End::Fail(_) => Self::Failed,
+            End::Lost => Self::Lost,
         }
     }
 }
@@ -205,6 +230,49 @@ async fn release(
     }
 
     bullmq::Error::Delayed
+}
+
+/// Whether the end date of a schedule comes before the planned time of this run. `BullMQ` still plans a run when the last one is over before the end date.
+fn is_after_the_end(job: &bullmq::Job) -> bool {
+    let repeat = job.opts().repeat.as_ref();
+    let end = repeat.and_then(|repeat| repeat.end_date);
+    let planned = job.id().rsplit(':').next().map(str::parse::<u64>);
+
+    matches!((planned, end), (Some(Ok(planned)), Some(end)) if planned > end)
+}
+
+/// Moves a job that can't end yet behind its open children, and returns how the run ends then. The stalled check recovers a job whose move failed.
+async fn behind_children(
+    end: End,
+    job: &bullmq::Job,
+    attempt: &Attempt,
+    drain: &mut watch::Receiver<Option<Instant>>,
+) -> End {
+    let without_children = match end {
+        End::Complete(_) if attempt.has_open_children() => end,
+        // The children finished before the job could wait, and it has to see their results.
+        End::Wait => End::Release(Duration::ZERO),
+        end => return end,
+    };
+    let moved = tokio::select! {
+        biased;
+        () = expired(drain, Duration::from_millis(250)) => {
+            tracing::error!(queue = job.queue_name(), job = job.name(), id = job.id(), "Timed out moving the job behind its children.");
+            return End::Wait;
+        }
+        moved = job.move_to_waiting_children(None) => moved,
+    };
+
+    match moved {
+        Ok(false) => without_children,
+        Ok(true) => End::Wait,
+        // A child already failed this job.
+        Err(bullmq::Error::Unrecoverable(error)) => End::Fail(laravel::Error::msg(error)),
+        Err(error) => {
+            tracing::error!(queue = job.queue_name(), job = job.name(), id = job.id(), %error, "Failed to move the job behind its children.");
+            End::Wait
+        }
+    }
 }
 
 /// Renews the lock, and returns when the job has to stop unless it's renewed again.
